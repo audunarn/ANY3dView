@@ -20,6 +20,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   resolve:
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     outputs:
       peer: ${{ steps.refs.outputs.peer }}
@@ -42,6 +43,7 @@ jobs:
           printf 'peer=%s\nmesh=%s\nfem=%s\nstructure=%s\n' "$peer" "$mesh" "$fem" "$structure" | tee -a "$GITHUB_OUTPUT"
   core:
     needs: resolve
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +93,7 @@ jobs:
           python -I -c "import any3dview, anytk3d; assert anytk3d.Point3D is any3dview.Point3D; from anytk3d.capture import render_canvas"
   geometry:
     needs: resolve
+    timeout-minutes: 15
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -121,6 +124,7 @@ jobs:
           python -m pytest -q tests/test_anygeometry_adapter.py tests/test_tessellation_quality.py
   desktop:
     needs: resolve
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     env:
       ANY3DVIEW_RUN_GUI_TESTS: "1"
@@ -156,6 +160,7 @@ jobs:
 
   consumers:
     needs: resolve
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
       # Resolved here so a failed lookup cannot block the other jobs.
@@ -238,3 +243,49 @@ jobs:
           python -m pytest -q tests/test_viewer_backend_integration.py tests/test_viewport_commercial_selection.py
           cd ../ANYstructure
           python -m pytest -q tests/test_viewer_backend.py
+
+  qt:
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    env:
+      ANY3DVIEW_RUN_QT_TESTS: "1"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install Linux Qt/XCB and Mesa runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libegl1 libgl1-mesa-dri libgl-dev libx11-xcb1 libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxkbcommon-x11-0
+      - name: Install a wheel with the Qt extra
+        run: python -m pip install ".[dev,gpu,qt]"
+      - name: Require installed Qt imports without a source-tree fallback
+        run: python -I -c "import pathlib, any3dview, PySide6, moderngl; from any3dview.qt import QtViewerHostAdapter; assert 'site-packages' in pathlib.Path(any3dview.__file__).parts; print(PySide6.__version__, any3dview.__file__)"
+      - name: Windows software host contracts
+        if: runner.os == 'Windows'
+        env:
+          QT_QPA_PLATFORM: offscreen
+          ANY3DVIEW_DISABLE_GPU: "1"
+        run: python -m pytest tests/test_qt_host.py -q -o pythonpath= --junitxml=qt-results.xml
+      - name: Linux software and required GPU host contracts
+        if: runner.os == 'Linux'
+        env:
+          QT_QPA_PLATFORM: xcb
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          ANY3DVIEW_RUN_QT_GPU_TESTS: "1"
+        run: xvfb-run -a python -m pytest tests/test_qt_host.py -q -o pythonpath= --junitxml=qt-results.xml
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        if: always()
+        with:
+          name: qt-${{ matrix.os }}-${{ matrix.python }}
+          path: qt-results.xml
+          if-no-files-found: error

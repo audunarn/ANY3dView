@@ -100,7 +100,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ["3.11", "3.14"]
-        geometry: ["ANYgeometry==0.4.0", "ANYgeometry>=0.4.3,<0.5"]
+        geometry: ["ANYgeometry==0.4.5", "ANYgeometry>=0.4.5,<0.5"]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

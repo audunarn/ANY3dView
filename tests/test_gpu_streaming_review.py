@@ -8,7 +8,7 @@ from test_performance_review_oracle import Scene, mesh as animation_mesh
 
 @pytest.fixture
 def gpu():
-    import moderngl
+    moderngl=pytest.importorskip("moderngl")
     from any3dview.gpu.renderer import ModernGLRenderer
     ctx = moderngl.create_standalone_context(require=330)
     renderer = ModernGLRenderer(ctx)

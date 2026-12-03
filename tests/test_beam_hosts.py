@@ -19,7 +19,7 @@ def mesh(**fields):
 
 
 @pytest.mark.parametrize("toolkit",["tk","qt"])
-def test_real_host_line_pixels_picking_and_scalar_only_uploads(toolkit):
+def test_real_host_line_pixels_picking_and_scalar_only_uploads(toolkit, tmp_path):
     if toolkit=="tk":
         import tkinter as tk
         from any3dview.gpu import Any3DView
@@ -68,8 +68,7 @@ def test_real_host_line_pixels_picking_and_scalar_only_uploads(toolkit):
         assert not hits((0.,.6,0.)) and hits((0.,-.6,0.))[0].identity==305
         handle.set_active_elements(None);handle.update_element_scalars(None);handle.update_node_scalars([0.,1.,0.,1.]);pump();image=np.asarray(viewer.capture_image())
         left=pixel((-.85,-.6,0.));right=pixel((.85,-.6,0.));assert left[2]>left[0] and right[0]>right[2]
-        evidence=Path("C:/ANYworkspaceWork/anypost-20261012/beam-viewer-evidence")
-        (evidence/f"host-{toolkit}-runtime.json").write_text(json.dumps({"python":sys.version,"executable":sys.executable,"viewer_module":any3dview.__file__,"backend":viewer.backend_name,"GL":{k:renderer.ctx.info.get(k) for k in ("GL_VENDOR","GL_RENDERER","GL_VERSION")},"initial_lower":lower.tolist(),"initial_upper":upper.tolist(),"node_left":left.tolist(),"node_right":right.tolist(),"geometry_uploads":renderer.geometry_uploads,"scalar_buffer_updates":renderer.scalar_buffer_updates,"lines":2,"frames":renderer.frame_count},indent=2))
+        (tmp_path/f"host-{toolkit}-runtime.json").write_text(json.dumps({"python":sys.version,"executable":sys.executable,"viewer_module":any3dview.__file__,"backend":viewer.backend_name,"GL":{k:renderer.ctx.info.get(k) for k in ("GL_VENDOR","GL_RENDERER","GL_VERSION")},"initial_lower":lower.tolist(),"initial_upper":upper.tolist(),"node_left":left.tolist(),"node_right":right.tolist(),"geometry_uploads":renderer.geometry_uploads,"scalar_buffer_updates":renderer.scalar_buffer_updates,"lines":2,"frames":renderer.frame_count},indent=2))
     finally:close()
 
 

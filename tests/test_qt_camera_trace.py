@@ -60,6 +60,7 @@ def test_failed_render_propagates_without_claiming_submission():
 
 def test_current_renderer_uploads_new_camera_frame_uniforms():
     import numpy as np
+    pytest.importorskip("moderngl")
     from any3dview.gpu.renderer import ModernGLRenderer, _matrix_bytes
     class Uniform:
         def __init__(self):self.writes=[];self.value=None

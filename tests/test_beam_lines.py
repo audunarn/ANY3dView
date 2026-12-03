@@ -27,12 +27,11 @@ def test_invalid_line_mapping_scalar_shape_and_infinite_values_refused(mutation)
 
 
 @pytest.fixture
-def renderer():
-    import moderngl
+def renderer(tmp_path):
+    moderngl=pytest.importorskip("moderngl")
     from any3dview.gpu.renderer import ModernGLRenderer
     context=moderngl.create_standalone_context(require=330)
-    root=Path(r"C:/ANYworkspaceWork/anypost-20261012/beam-viewer-evidence")
-    (root/"gpu-runtime.json").write_text(json.dumps({key:context.info.get(key) for key in ("GL_VENDOR","GL_RENDERER","GL_VERSION")}),encoding="utf-8")
+    (tmp_path/"gpu-runtime.json").write_text(json.dumps({key:context.info.get(key) for key in ("GL_VENDOR","GL_RENDERER","GL_VERSION")}),encoding="utf-8")
     renderer=ModernGLRenderer(context)
     yield renderer
     renderer.release();context.release()

@@ -27,7 +27,8 @@ class Pump(QObject):
 
 @pytest.fixture
 def pump():
-    app=QCoreApplication.instance() or QCoreApplication([])
+    from PySide6.QtWidgets import QApplication  # a core-only app would abort later widget tests
+    app=QApplication.instance() or QApplication([])
     p=Pump();yield p
     if not p._closed:p.destroy()
 

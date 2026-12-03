@@ -48,12 +48,11 @@ def test_cpu_color_stops_match_endpoints_clamping_and_explicit_range():
     assert scalar_color(.5,0.,2.,stops)=='#008080'
 
 @pytest.fixture
-def renderer():
-    import moderngl
+def renderer(tmp_path):
+    moderngl=pytest.importorskip("moderngl")
     from any3dview.gpu.renderer import ModernGLRenderer
     ctx=moderngl.create_standalone_context(require=330)
-    e=Path('C:/ANYworkspaceWork/anypost-20261012/retained-appearance-adoption-20261013-001')
-    (e/'gpu-runtime.json').write_text(json.dumps({k:ctx.info.get(k) for k in ('GL_VENDOR','GL_RENDERER','GL_VERSION')}))
+    (tmp_path/'gpu-runtime.json').write_text(json.dumps({k:ctx.info.get(k) for k in ('GL_VENDOR','GL_RENDERER','GL_VERSION')}))
     r=ModernGLRenderer(ctx);yield r;r.release();ctx.release()
 
 def pixel(fb,camera,point):

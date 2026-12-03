@@ -26,10 +26,6 @@ jobs:
       mesh: ${{ steps.refs.outputs.mesh }}
       fem: ${{ steps.refs.outputs.fem }}
       structure: ${{ steps.refs.outputs.structure }}
-      geometry: ${{ steps.refs.outputs.geometry }}
-      solver: ${{ steps.refs.outputs.solver }}
-      post: ${{ steps.refs.outputs.post }}
-      loads: ${{ steps.refs.outputs.loads }}
     steps:
       - name: Freeze cross-repository source identities
         id: refs
@@ -43,12 +39,7 @@ jobs:
           mesh=$(gh api "repos/audunarn/ANYmesh/commits/$MESH_REF" --jq .sha)
           fem=$(gh api repos/audunarn/ANYfem/commits/HEAD --jq .sha)
           structure=$(gh api repos/audunarn/ANYstructure/commits/HEAD --jq .sha)
-          geometry=$(gh api repos/audunarn/ANYgeometry/commits/HEAD --jq .sha)
-          solver=$(gh api repos/audunarn/ANYfeSolver/commits/HEAD --jq .sha)
-          post=$(gh api repos/audunarn/ANYpost/commits/HEAD --jq .sha)
-          loads=$(gh api repos/audunarn/ANYloads/commits/HEAD --jq .sha)
           printf 'peer=%s\nmesh=%s\nfem=%s\nstructure=%s\n' "$peer" "$mesh" "$fem" "$structure" | tee -a "$GITHUB_OUTPUT"
-          printf 'geometry=%s\nsolver=%s\npost=%s\nloads=%s\n' "$geometry" "$solver" "$post" "$loads" | tee -a "$GITHUB_OUTPUT"
   core:
     needs: resolve
     strategy:
@@ -167,6 +158,18 @@ jobs:
     needs: resolve
     runs-on: ubuntu-latest
     steps:
+      # Resolved here so a failed lookup cannot block the other jobs.
+      - name: Freeze consumer-only owner source identities
+        id: owners
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          geometry=$(gh api repos/audunarn/ANYgeometry/commits/HEAD --jq .sha)
+          solver=$(gh api repos/audunarn/ANYfeSolver/commits/HEAD --jq .sha)
+          post=$(gh api repos/audunarn/ANYpost/commits/HEAD --jq .sha)
+          loads=$(gh api repos/audunarn/ANYloads/commits/HEAD --jq .sha)
+          printf 'geometry=%s\nsolver=%s\npost=%s\nloads=%s\n' "$geometry" "$solver" "$post" "$loads" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           path: ANY3dView
@@ -198,25 +201,25 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: audunarn/ANYgeometry
-          ref: ${{ needs.resolve.outputs.geometry }}
+          ref: ${{ steps.owners.outputs.geometry }}
           path: ANYgeometry
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: audunarn/ANYfeSolver
-          ref: ${{ needs.resolve.outputs.solver }}
+          ref: ${{ steps.owners.outputs.solver }}
           path: ANYfeSolver
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: audunarn/ANYpost
-          ref: ${{ needs.resolve.outputs.post }}
+          ref: ${{ steps.owners.outputs.post }}
           path: ANYpost
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: audunarn/ANYloads
-          ref: ${{ needs.resolve.outputs.loads }}
+          ref: ${{ steps.owners.outputs.loads }}
           path: ANYloads
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1

@@ -4,6 +4,7 @@ include THIRD_PARTY_NOTICES.md
 include pyproject.toml
 include run_gui.py
 recursive-include tests *.py
+recursive-include tests/data *.json
 recursive-include benchmarks *.py
 recursive-include benchmark-results *.json
 recursive-include packaging *.py *.md

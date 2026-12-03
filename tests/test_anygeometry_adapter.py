@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import importlib
+import json
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -41,6 +43,27 @@ def test_schema_five_exact_curves_use_owner_evaluation_after_round_trip():
             np.testing.assert_allclose(values[:,0]**2+values[:,1]**2,1.,atol=1e-12)
             np.testing.assert_allclose(values[:,0]**2+values[:,2]**2,1.,atol=1e-12)
     assert anygeometry.to_dict(restored)==before
+
+
+def test_schema_four_document_written_by_0_4_0_loads_and_displays():
+    # Protects schema 4 now that ANYgeometry 0.4.0 is no longer installed in CI.
+    from any3dview.adapters.anygeometry.tessellation import sampled_edge
+    from any3dview.adapters.anygeometry.policy import TessellationPolicy
+    path = Path(__file__).with_name("data") / "anygeometry_0_4_0_schema4.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document["version"] == 4
+    model = anygeometry.from_dict(document)
+
+    arcs = [edge for edge in model.edges.values() if type(edge.curve).__name__ == "Arc"]
+    assert len(arcs) == 1
+    values = sampled_edge(model, arcs[0].id, TessellationPolicy(), 0)
+    assert len(values) > 2
+    np.testing.assert_allclose(np.linalg.norm(values - (2.0, 0.0, 0.0), axis=1), 1.0, atol=1e-12)
+
+    viewer = _QueuedViewer()
+    layer = GeometryLayer(model, DisplayPolicy(mode=DisplayMode.STRUCTURAL)).attach(viewer)
+    assert sum(handle.mesh.triangle_count for _key, handle in layer.handles) == 2
+    layer.close()
 
 
 @dataclass

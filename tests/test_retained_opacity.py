@@ -120,7 +120,7 @@ def test_failure_restores_entry_renderer_and_picking(failure):
 
 @pytest.fixture
 def renderer():
-    import moderngl
+    moderngl=pytest.importorskip("moderngl")
     from any3dview.gpu.renderer import ModernGLRenderer
     context = moderngl.create_standalone_context(require=330)
     r = ModernGLRenderer(context)

@@ -50,7 +50,7 @@ def test_batched_outline_projection_preserves_all_semantic_edges(monkeypatch):
     camera = Camera3D(); camera.set_orbit(azimuth=.6, elevation=.4, distance=10.)
     viewer = SimpleNamespace(camera=camera, viewport_size=(800,600),
         _host=SimpleNamespace(framebuffer_size=lambda:(1600,1200)),
-        _section_plane=None, _outline_groups=lambda *args:None)
+        _section_plane=None, _effective_section=None, _outline_groups=lambda *args:None)
     mesh = MeshArrays(np.array([[0.,0.,0.],[1.,0.,0.],[1.,1.,0.],[0.,1.,0.]]),
         np.array([[0,1,2],[0,2,3]],dtype=np.uint32),
         triangle_to_element=np.array([0,0],dtype=np.uint32))

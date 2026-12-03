@@ -15,7 +15,7 @@ def mesh():
 
 @pytest.fixture
 def renderer(tmp_path):
-    import moderngl
+    moderngl=pytest.importorskip("moderngl")
     from any3dview.gpu.renderer import ModernGLRenderer
     from any3dview.gpu import renderer as module
     ctx=moderngl.create_standalone_context(require=330)

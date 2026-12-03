@@ -49,7 +49,8 @@ class Hover(QObject):
 
 @pytest.fixture
 def hover():
-    app=QCoreApplication.instance() or QCoreApplication([])
+    from PySide6.QtWidgets import QApplication  # a core-only app would abort later widget tests
+    app=QApplication.instance() or QApplication([])
     h=Hover();yield h
     h._cancel_hover()
 

@@ -1,0 +1,220 @@
+{
+ "checksum": {
+  "algorithm": "sha256",
+  "value": "5c0ba30461e1ca8300f630702c805aa0e2076b0b2722cc6e9b905ffe27136a91"
+ },
+ "construction_vertices": [],
+ "coordinates": {
+  "coordinate_transform": null,
+  "crs": {},
+  "local_origin": [
+   0.0,
+   0.0,
+   0.0
+  ],
+  "units": "m"
+ },
+ "edges": [
+  {
+   "curve": {
+    "type": "straight"
+   },
+   "end": 2,
+   "id": 1,
+   "start": 1
+  },
+  {
+   "curve": {
+    "type": "straight"
+   },
+   "end": 3,
+   "id": 2,
+   "start": 2
+  },
+  {
+   "curve": {
+    "type": "straight"
+   },
+   "end": 4,
+   "id": 3,
+   "start": 3
+  },
+  {
+   "curve": {
+    "type": "straight"
+   },
+   "end": 1,
+   "id": 4,
+   "start": 4
+  },
+  {
+   "curve": {
+    "type": "arc",
+    "via_vertex": 6
+   },
+   "end": 7,
+   "id": 5,
+   "start": 5
+  }
+ ],
+ "extensions": {},
+ "faces": [
+  {
+   "corners": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "holes": [],
+   "id": 1,
+   "loop": [
+    [
+     1,
+     true
+    ],
+    [
+     2,
+     true
+    ],
+    [
+     3,
+     true
+    ],
+    [
+     4,
+     true
+    ]
+   ],
+   "metadata": {},
+   "parameterization": null,
+   "surface": {
+    "origin": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "type": "plane",
+    "u_vector": [
+     1.0,
+     0.0,
+     0.0
+    ],
+    "v_vector": [
+     0.0,
+     1.0,
+     0.0
+    ]
+   }
+  }
+ ],
+ "features": {
+  "baseline": null,
+  "next_id": 1,
+  "records": [],
+  "version": 1
+ },
+ "groups": {},
+ "id_state": {
+  "attachment": 1,
+  "coedge": 1,
+  "edge": 6,
+  "face": 2,
+  "face_use": 1,
+  "junction": 1,
+  "member": 1,
+  "member_edge_use": 1,
+  "part": 1,
+  "sheet": 1,
+  "vertex": 8
+ },
+ "model_id": "cf70c835-212f-4091-b276-ae52acc16bde",
+ "replacement_history": [],
+ "revision": 4,
+ "schema": "anygeometry",
+ "structural": {
+  "attachments": [],
+  "coedges": [],
+  "face_uses": [],
+  "junctions": [],
+  "member_edge_uses": [],
+  "members": [],
+  "parts": [],
+  "sheets": []
+ },
+ "structural_replacement_history": [],
+ "tags": [],
+ "tolerance": {
+  "aabb_padding": 1e-09,
+  "angular": 1e-10,
+  "area": 1e-18,
+  "coincidence": 1e-09,
+  "curve_fit_residual": 1e-08,
+  "healing": 1e-07,
+  "length": 1e-09,
+  "merge_length": 1e-07,
+  "parameter": 1e-10,
+  "relative_area": 1e-14,
+  "relative_length": 1e-12,
+  "surface_residual": 1e-08
+ },
+ "version": 4,
+ "vertices": [
+  {
+   "id": 1,
+   "position": [
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "id": 2,
+   "position": [
+    1.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "id": 3,
+   "position": [
+    1.0,
+    1.0,
+    0.0
+   ]
+  },
+  {
+   "id": 4,
+   "position": [
+    0.0,
+    1.0,
+    0.0
+   ]
+  },
+  {
+   "id": 5,
+   "position": [
+    3.0,
+    0.0,
+    0.0
+   ]
+  },
+  {
+   "id": 6,
+   "position": [
+    2.0,
+    1.0,
+    0.0
+   ]
+  },
+  {
+   "id": 7,
+   "position": [
+    1.0,
+    0.0,
+    0.0
+   ]
+  }
+ ]
+}

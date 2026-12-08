@@ -32,9 +32,9 @@ not a claim that an existing published wheel contains the Qt host.
 ## Installation
 
 ```bash
-pip install ANY3dView
+pip install ANY3dView                # requires Python 3.14
 pip install "ANY3dView[gpu]"       # ModernGL + bundled TkGL + Pillow capture
-pip install "ANY3dView[geometry]"  # ANYgeometry adapter (Python 3.11+)
+pip install "ANY3dView[geometry]"  # ANYgeometry adapter
 ```
 
 Geometry display requires the complete geometry extra, including mapbox-earcut.
@@ -63,10 +63,9 @@ Portable `ViewerState` now includes a copied light and immutable selection
 configuration. The new optional fields default to `None`, preserving the
 receiver's settings for callers constructing the older state shape.
 
-The `Viewer compatibility` workflow tests Python 3.10–3.14 core contracts on
-Windows, Linux and macOS, geometry extras on Python 3.11/3.14, installed wheel
-pairs, Linux desktop rendering, and ANYfem/ANYstructure consumer contracts.
-Geometry's Python 3.11 minimum does not change the core's Python 3.10 support.
+The `Viewer compatibility` workflow runs on Python 3.14: core contracts on
+Windows, Linux and macOS, geometry extras, installed wheel pairs, Linux desktop
+rendering, and ANYfem/ANYstructure consumer contracts.
 The workflow checks sibling repositories at their default branch. Manual runs
 accept a `peer_ref` branch or commit for testing coordinated viewer changes
 before merging them. Consumer repositories must contain their matching changes.

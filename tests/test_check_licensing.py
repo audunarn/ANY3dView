@@ -85,6 +85,35 @@ def test_version_without_review_record_is_refused(repository) -> None:
     assert f"any3dview-{UNREVIEWED}-licence-review.md" in str(refusal.value)
 
 
+def test_reviewed_release_without_its_record_is_refused(repository) -> None:
+    root, gate = repository
+    _record(root, REVIEWED).unlink()
+    with pytest.raises(SystemExit, match="no licence review for 0.5.5"):
+        gate.main()
+
+
+@pytest.mark.parametrize("link", ["record", "directory"])
+def test_review_record_reached_through_a_link_is_refused(
+    repository, tmp_path: Path, link: str
+) -> None:
+    root, gate = repository
+    record = _record(root, REVIEWED)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.move(record, outside / record.name)
+    try:
+        if link == "record":
+            record.symlink_to(outside / record.name)
+        else:
+            record.parent.rmdir()
+            record.parent.symlink_to(outside, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(f"symbolic links unavailable: {error}")
+    assert record.is_file()
+    with pytest.raises(SystemExit, match="through a link"):
+        gate.main()
+
+
 @pytest.mark.parametrize(
     "content",
     [
@@ -94,6 +123,8 @@ def test_version_without_review_record_is_refused(repository) -> None:
         f"Notes\n# ANY3dView {UNREVIEWED} licence review\n- Reviewed.\n",
         f"# ANY3dView {UNREVIEWED} licence review\n",
         f"# ANY3dView {UNREVIEWED} licence review\n\n   \n",
+        f"# ANY3dView {UNREVIEWED} licence review\x0b- Reviewed.\n",
+        f"# ANY3dView {UNREVIEWED} licence review - Reviewed.\n",
     ],
     ids=[
         "empty",
@@ -102,6 +133,8 @@ def test_version_without_review_record_is_refused(repository) -> None:
         "heading-not-first",
         "heading-only",
         "blank-body",
+        "vertical-tab-is-not-a-line-break",
+        "line-separator-is-not-a-line-break",
     ],
 )
 def test_review_record_must_be_for_this_version_and_have_content(
@@ -114,12 +147,20 @@ def test_review_record_must_be_for_this_version_and_have_content(
         gate.main()
 
 
-@pytest.mark.parametrize("version", ["../release/any3dview-0.5.5", "0.5.5/..", ""])
+@pytest.mark.parametrize(
+    "version",
+    ["../release/any3dview-0.5.5", "0.5.5/..", "", "0.5.05", "00.5.5", "0.5", "v0.5.5"],
+)
 def test_version_that_is_not_a_release_number_is_refused(
     repository, version: str
 ) -> None:
     root, gate = repository
     _set_version(root, version)
+    if version and "/" not in version:
+        _record(root, version).write_text(
+            f"# ANY3dView {version} licence review\n\n- Reviewed.\n",
+            encoding="utf-8",
+        )
     with pytest.raises(SystemExit, match="release number"):
         gate.main()
 

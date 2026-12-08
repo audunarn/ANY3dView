@@ -11,13 +11,15 @@ except ModuleNotFoundError:  # Python 3.10
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE_NUMBER = r"[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?"
+# Canonical MAJOR.MINOR.PATCH only: the build normalises other spellings, so the
+# record would not name the version that is actually released.
+RELEASE_NUMBER = r"(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}"
 
 
 def check_review_record(version: str) -> None:
     """Require a written licence review for exactly this version.
 
-    Only the record's presence, heading and a non-empty body are checked; what
+    Only the record's location, heading and a non-empty body are checked; what
     the review says is the reviewer's responsibility.
     """
 
@@ -27,9 +29,12 @@ def check_review_record(version: str) -> None:
     record = ROOT / name
     if not record.is_file():
         raise SystemExit(f"no licence review for {version}: {name} is missing")
-    lines = record.read_text(encoding="utf-8").splitlines()
+    if record.resolve() != ROOT.resolve() / name:
+        raise SystemExit(f"{name}: licence review must not be reached through a link")
+    # Not splitlines(): it also breaks on characters that do not end a line.
+    lines = record.read_text(encoding="utf-8").split("\n")
     heading = f"# ANY3dView {version} licence review"
-    if not lines or lines[0].rstrip() != heading:
+    if lines[0].rstrip() != heading:
         raise SystemExit(f"{name}: licence review must start with {heading!r}")
     if not any(line.strip() for line in lines[1:]):
         raise SystemExit(f"{name}: licence review has no content")

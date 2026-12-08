@@ -32,8 +32,8 @@ The assessment found 3 playback regressions on the pre-integration local viewer;
 the pinned playback branch passes all 3. The local performance delta passes 11
 focused checks. Those are input evidence, not acceptance of the combined artifact.
 
-Automatic viewer CI retains Python 3.10–3.14 and geometry version/platform
-coverage, and adds installed Qt checks. ANYfem owns its application-level Qt
+Automatic viewer CI runs on Python 3.14 with geometry version/platform
+coverage and installed Qt checks. ANYfem owns its application-level Qt
 profile and will test the immutable combined viewer commit. Runtime and packaging
 checks do not authorize new scientific scope or a published package version.
 

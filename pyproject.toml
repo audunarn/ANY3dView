@@ -16,7 +16,7 @@ license-files = [
 authors = [
     { name = "Audun Arnesen Nyhus", email = "audunarn@gmail.com" },
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.14"
 keywords = ["3d", "visualization", "mesh", "camera", "selection", "finite element"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -25,10 +25,6 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Multimedia :: Graphics :: 3D Rendering",
     "Topic :: Scientific/Engineering :: Visualization",

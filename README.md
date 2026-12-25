@@ -365,7 +365,8 @@ cache ceiling.
 
 GPU Tk and Qt hosts support these line fields. The Qt software host draws node
 fields along lines that are not mapped to elements, in constant-colour pieces
-within about 6 of 255 levels of the exact colour; nearer surfaces hide them.
+within about 6 of 255 levels of the exact colour. They are sorted by depth with
+the surfaces; where a line pierces a surface the hidden part is approximate.
 Fields on lines mapped to elements (element scalars, active elements, node
 scalars) are still refused explicitly before attachment or mutation. Automatic
 Qt software fallback similarly reports the refusal instead of attaching an

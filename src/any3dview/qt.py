@@ -103,9 +103,10 @@ class _SoftwareChunkPrep:
         self.points = points
         self.point_selected = point_selected
         self.outline_loops = ()
-        # Lines coloured by a node field: (starts, ends, middles of the whole
-        # visible lines, whether a piece begins / ends its line, colours), or
-        # None when the chunk has no such lines.
+        # Lines coloured by a node field: (starts, ends, points that give the
+        # depth, whether a piece begins / ends its line, colours, triangle and
+        # piece indices of the surfaces the pieces lie on), or None when the
+        # chunk has no such lines.
         self.field_lines = None
 
 
@@ -1106,7 +1107,11 @@ class QtViewer(RetainedViewer, QWidget):
         return prep
 
     def _software_field_lines(self, mesh, world, mask, appearance):
-        """World-space pieces of the lines a node field colours, as on the GPU."""
+        """World-space pieces of the lines a node field colours, as on the GPU.
+
+        An edge of a surface is sorted as a whole, together with the triangles
+        it belongs to; the pieces of any other line are sorted one by one.
+        """
         values = mesh.node_scalars
         finite = values[np.isfinite(values)]
         limits = (appearance.get("scalar_range") or (float(finite.min()),float(finite.max()))) if len(finite) else (0.,1.)
@@ -1139,11 +1144,26 @@ class QtViewer(RetainedViewer, QWidget):
                     keep[piece] = False
                 else:
                     starts[piece], stops[piece] = clipped[0].to_tuple(), clipped[1].to_tuple()
+        # Triangle edges that are drawn as lines: (triangle, line) pairs.
+        count = max(len(world), 1)
+        triangles = np.asarray(mesh.triangles, dtype=np.int64).reshape((-1,3))
+        keys = np.sort(ends.astype(np.int64), axis=1)@(count,1)
+        sides = np.sort(triangles[:,[[0,1],[1,2],[2,0]]], axis=2)@(count,1)
+        order = np.argsort(keys, kind="stable")
+        low_side = np.searchsorted(keys[order], sides.ravel(), side="left")
+        repeats = np.searchsorted(keys[order], sides.ravel(), side="right")-low_side
+        of_triangle = np.repeat(np.repeat(np.arange(len(triangles)),3), repeats)
+        of_line = order[np.repeat(low_side, repeats)+np.arange(len(of_triangle))
+                        -np.repeat(np.cumsum(repeats)-repeats, repeats)]
+        on_surface = np.isin(np.arange(len(ends)), of_line)
         line = line[keep]
+        starts, stops = starts[keep], stops[keep]
+        places = np.where(on_surface[line][:,None], middle[line], 0.5*(starts+stops))
         change = line[1:] != line[:-1]
         first, last = np.append(True, change)[:len(line)], np.append(change, True)[:len(line)]
-        return (starts[keep], stops[keep], middle[line], first, last,
-                [color for color, kept in zip(colors, keep.tolist()) if kept])
+        return (starts, stops, places, first, last,
+                [color for color, kept in zip(colors, keep.tolist()) if kept],
+                of_triangle, of_line, line)
 
     def _software_recolor(self, entry, handle, chunk_id, mesh, triangles):
         """Per-triangle colours for admitted ``triangles`` with face colours set.
@@ -1214,13 +1234,19 @@ class QtViewer(RetainedViewer, QWidget):
                     faces.append((sum(p[2] for p in screen)/len(screen), screen, prep.colors[position], appearance))
                 if prep.field_lines is not None:
                     # The lines carry the field; plain outlines of the same
-                    # edges would hide its colours. The depth is that of the
-                    # whole line, as for outlines, so nearer surfaces hide it.
+                    # edges would hide its colours. Lines are sorted by depth
+                    # with the surfaces, so nearer surfaces hide them; an edge
+                    # is painted after the triangles it belongs to.
                     if self.show_mesh_lines or not appearance.get("mesh_lines"):
-                        starts, stops, middles, first, last, colors = prep.field_lines
+                        starts, stops, places, first, last, colors, of_triangle, of_line, line = prep.field_lines
                         a_screen, a_visible = self._project_world_points(starts, frame)
                         b_screen, b_visible = self._project_world_points(stops, frame)
-                        depths = (middles-frame.origin)@frame.basis[2]
+                        depths = (places-frame.origin)@frame.basis[2]
+                        if len(of_line):
+                            corners = (world-frame.origin)@frame.basis[2]
+                            nearest = np.full(len(mesh.lines), np.inf)
+                            np.minimum.at(nearest, of_line, corners[mesh.triangles[of_triangle]].mean(axis=1))
+                            depths = np.minimum(depths, nearest[line])
                         on_top = appearance.get("line_overlay") or not self._occlude_lines
                         # Pieces are drawn with flat ends, so that a wide line
                         # does not run on into its neighbour's colour. The ends

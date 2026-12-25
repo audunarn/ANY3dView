@@ -86,7 +86,8 @@ def scalar_line_pieces(start,end,minimum,maximum,colormap=None):
         return np.where(inside,np.clip(position,0.,1.),np.where(k>0,1.,0.))
     low,high=cut(step),cut(step+1)
     band=np.searchsorted(edges,a[line]+0.5*(low+high)*(b-a)[line],side='right')
-    keep=(high>low)
+    # An end that lies on a band edge can leave a piece of rounding error only.
+    keep=high-low>1e-9
     line,low,high,band=line[keep],low[keep],high[keep],band[keep]
     return line,low,high,[palette[k] if ok else None for k,ok in zip(band.tolist(),finite[line].tolist())]
 

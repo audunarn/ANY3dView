@@ -94,6 +94,14 @@ def test_pieces_without_a_value_or_without_a_range():
     assert (start, end) == (0.0, 1.0) and np.abs(rgb(color) - rgb(scalar_color(2.0, 2.0, 2.0))).max() <= 7
 
 
+def test_an_end_on_a_colour_stop_leaves_no_sliver():
+    # The first end lies on the stop at 0.5 but for rounding; a sliver would be painted as a dot of the wrong colour.
+    colormap = ((0.10771756818072054, "#ca474d"), (0.5, "#77e0dd"), (0.5, "#33104c"))
+    _, low, high, _ = scalar_line_pieces([140.8374524190102], [-34.61363172128023], 18.448431293126795,
+                                         263.22647354489357, colormap)
+    assert (high - low).min() > 1e-3
+
+
 def test_painted_line_has_the_field_colours():
     viewer, (handle,) = view(line_mesh([-1.0, 1.0]), scalar_range=(-0.8, 0.8))
     image = paint(viewer)
@@ -125,6 +133,35 @@ def test_nearer_surface_hides_the_line_unless_lines_are_not_occluded():
     assert follows(viewer, image, (1.5, 0.0, 0.0), lambda x: x / 2, (-1.0, 1.0))
     viewer.set_occlude_lines(False)
     assert follows(viewer, paint(viewer), (0.1, 0.03, 0.0), lambda x: x / 2, (-1.0, 1.0))
+
+
+def test_line_through_a_surface_is_hidden_behind_it_only():
+    mesh = line_mesh([-1.0, 1.0])
+    slanted = MeshArrays(np.array([[-2.0, 0.0, -2.0], [2.0, 0.0, 2.0]]), NONE, lines=mesh.lines, node_scalars=mesh.node_scalars)
+    viewer, _ = view(slanted, scalar_range=(-1.0, 1.0))
+    # A wide plate at z = 0: the line is under it for x < 0 and above it for x > 0.
+    plate = MeshArrays(np.array([[-3.0, -1.0, 0.0], [3.0, -1.0, 0.0], [3.0, 1.0, 0.0], [-3.0, 1.0, 0.0]]),
+                       np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32))
+    viewer.add_mesh_arrays(plate, color="#808080", two_sided_shell=True)
+    image = paint(viewer)
+    assert np.array_equal(at(viewer, image, (-1.0, 0.0, -1.0)), (128, 128, 128))
+    assert not np.array_equal(at(viewer, image, (1.0, 0.0, 1.0)), (128, 128, 128))
+
+
+@pytest.mark.parametrize("far", [(0.0, 0.0, 2.0), (0.0, 0.0, -2.0)])
+def test_edges_of_a_sloping_triangle_are_painted_after_it(far):
+    # Vertices 0 and 1 at one height, the third above or below: one of the edges is farther away than the triangle's middle.
+    points = np.array([[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, far[2]]])
+    mesh = MeshArrays(points, np.array([[0, 1, 2]], dtype=np.uint32), lines=np.array([[0, 1], [2, 1], [0, 2]], dtype=np.uint32),
+                      node_scalars=np.ones(3))
+    viewer, _ = view(mesh, face_colors=["#808080"], scalar_range=(0.0, 1.0), two_sided_shell=True, line_width=9)
+    image = paint(viewer)
+    centre = points.mean(axis=0)
+    assert np.array_equal(at(viewer, image, centre), (128, 128, 128))
+    for a, b in ((0, 1), (1, 2), (0, 2)):
+        middle = 0.5 * (points[a] + points[b])
+        inside = middle + 0.03 * (centre - middle)          # the half of the line's width that lies on the triangle
+        assert np.abs(at(viewer, image, inside) - rgb(scalar_color(1.0, 0.0, 1.0))).max() <= 7
 
 
 def test_section_selection_and_hidden_lines():

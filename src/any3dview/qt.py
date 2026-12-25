@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QWidget, QVBoxLayout
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
 from .core import Point3D, parse_color, _interpolate_thickness_color
-from .appearance import scalar_color
+from .appearance import scalar_color,scalar_line_pieces
 from .errors import FaceColorUpdateError, GPUUnavailableError
 from .retained_viewer import RetainedViewer, GPU_CAPABILITIES, _FrameProjection, _surface_outline_loops
 
@@ -87,7 +87,7 @@ class _SoftwareChunkPrep:
 
     __slots__ = ("handle", "signature", "world", "triangles", "colors",
                  "section_polygons", "line_segments", "line_selected",
-                 "points", "point_selected", "outline_loops")
+                 "points", "point_selected", "outline_loops", "field_lines")
 
     def __init__(self, handle, signature, world, triangles, colors,
                  section_polygons, line_segments, line_selected,
@@ -103,6 +103,10 @@ class _SoftwareChunkPrep:
         self.points = points
         self.point_selected = point_selected
         self.outline_loops = ()
+        # Lines coloured by a node field: (starts, ends, middles of the whole
+        # visible lines, whether a piece begins / ends its line, colours), or
+        # None when the chunk has no such lines.
+        self.field_lines = None
 
 
 # Position of the per-face colour tuple in ``_software_prep_signature``.
@@ -1066,7 +1070,10 @@ class QtViewer(RetainedViewer, QWidget):
             triangles.append(index)
             triangle_colors.append(color)
         line_segments, line_selected = [], []
-        if mesh.lines is not None and not appearance.get("mesh_lines"):
+        field_lines = None
+        if mesh.lines is not None and len(mesh.lines) and mesh.node_scalars is not None and mesh.element_scalars is None:
+            field_lines = self._software_field_lines(mesh, world, mask, appearance)
+        elif mesh.lines is not None and not appearance.get("mesh_lines"):
             hidden_lines=set(mask.get("hidden_lines",()))
             selected_lines=set(mask.get("selected_lines",()))
             for index,(a,b) in enumerate(mesh.lines):
@@ -1090,12 +1097,53 @@ class QtViewer(RetainedViewer, QWidget):
                                    points, point_selected)
         prep.outline_loops = tuple(_surface_outline_loops(
             mesh, triangles, self._outline_groups(entry, chunk_id, mesh),entry.get("outline_vertex_ids") if chunk_id is None else None))
+        prep.field_lines = field_lines
         cache = self._software_prep
         cache.pop(key, None)
         cache[key] = prep
         while len(cache) > _SOFTWARE_PREP_LIMIT:
             cache.pop(next(iter(cache)))
         return prep
+
+    def _software_field_lines(self, mesh, world, mask, appearance):
+        """World-space pieces of the lines a node field colours, as on the GPU."""
+        values = mesh.node_scalars
+        finite = values[np.isfinite(values)]
+        limits = (appearance.get("scalar_range") or (float(finite.min()),float(finite.max()))) if len(finite) else (0.,1.)
+        ends = np.asarray(mesh.lines)
+        line, low, high, colors = scalar_line_pieces(
+            values[ends[:,0]], values[ends[:,1]], *limits, appearance.get("colormap"))
+        start = world[ends[:,0]]
+        along = world[ends[:,1]]-start
+        middle = start+0.5*along
+        starts = start[line]+low[:,None]*along[line]
+        stops = start[line]+high[:,None]*along[line]
+        invalid = appearance["invalid_color"]
+        selected = set(mask.get("selected_lines",()))
+        colors = [self._highlight_fill if index in selected else color or invalid
+                  for index, color in zip(line.tolist(), colors)]
+        hidden = np.fromiter(mask.get("hidden_lines",()), dtype=np.int64)
+        keep = ~np.isin(line, hidden)
+        section = self._effective_section
+        if section is not None:
+            for index in np.unique(line[keep]):
+                a, b = ends[index]
+                visible = section.clip_segment(Point3D(*world[a]),Point3D(*world[b]))
+                if visible is None:
+                    keep &= line != index
+                else:
+                    middle[index] = 0.5*(np.array(visible[0].to_tuple())+np.array(visible[1].to_tuple()))
+            for piece in np.flatnonzero(keep):
+                clipped = section.clip_segment(Point3D(*starts[piece]),Point3D(*stops[piece]))
+                if clipped is None:
+                    keep[piece] = False
+                else:
+                    starts[piece], stops[piece] = clipped[0].to_tuple(), clipped[1].to_tuple()
+        line = line[keep]
+        change = line[1:] != line[:-1]
+        first, last = np.append(True, change)[:len(line)], np.append(change, True)[:len(line)]
+        return (starts[keep], stops[keep], middle[line], first, last,
+                [color for color, kept in zip(colors, keep.tolist()) if kept])
 
     def _software_recolor(self, entry, handle, chunk_id, mesh, triangles):
         """Per-triangle colours for admitted ``triangles`` with face colours set.
@@ -1136,7 +1184,7 @@ class QtViewer(RetainedViewer, QWidget):
         # camera-invariant per-primitive work from repeated frames.
         frame = _FrameProjection(self)
         section = self._effective_section if self._effective_section is not None and self._effective_section.enabled else None
-        faces, lines, points, outlines = [], [], [], []
+        faces, lines, points, outlines, field_segments = [], [], [], [], []
         for entry in self._display_entries().values():
             handle = entry["handle"]
             if handle.removed or not handle.visible:
@@ -1164,7 +1212,34 @@ class QtViewer(RetainedViewer, QWidget):
                         screen = screen_all[mesh.triangles[index]]
                     visible_triangles.append(index)
                     faces.append((sum(p[2] for p in screen)/len(screen), screen, prep.colors[position], appearance))
-                if self.show_mesh_lines and (appearance.get("mesh_lines") or entry.get("outline_groups") is None):
+                if prep.field_lines is not None:
+                    # The lines carry the field; plain outlines of the same
+                    # edges would hide its colours. The depth is that of the
+                    # whole line, as for outlines, so nearer surfaces hide it.
+                    if self.show_mesh_lines or not appearance.get("mesh_lines"):
+                        starts, stops, middles, first, last, colors = prep.field_lines
+                        a_screen, a_visible = self._project_world_points(starts, frame)
+                        b_screen, b_visible = self._project_world_points(stops, frame)
+                        depths = (middles-frame.origin)@frame.basis[2]
+                        on_top = appearance.get("line_overlay") or not self._occlude_lines
+                        # Pieces are drawn with flat ends, so that a wide line
+                        # does not run on into its neighbour's colour. The ends
+                        # of the line reach half a width out, as for other
+                        # lines; inside it a piece starts a pixel early, on top
+                        # of the previous one, which closes the seam.
+                        along = b_screen[:,:2]-a_screen[:,:2]
+                        length = np.hypot(along[:,0], along[:,1])
+                        along = along/np.where(length > 0, length, 1.0)[:,None]
+                        half = 0.5*appearance["line_width"]*pixel_ratio
+                        a_screen[:,:2] -= along*np.where(first, half, 1.0)[:,None]
+                        b_screen[:,:2] += along*np.where(last, half, 0.0)[:,None]
+                        for i in np.flatnonzero(a_visible & b_visible):
+                            screen = (tuple(a_screen[i]), tuple(b_screen[i]))
+                            if on_top:
+                                lines.append((*screen, dict(appearance, line_color=colors[i], flat_ends=True)))
+                            else:
+                                field_segments.append((float(depths[i]), 1, screen, colors[i], appearance))
+                elif self.show_mesh_lines and (appearance.get("mesh_lines") or entry.get("outline_groups") is None):
                     if section is None and visible_all.all():
                         # All admitted triangles are inside near/far: reuse their
                         # exact semantic boundaries and this frame's projection.
@@ -1188,6 +1263,7 @@ class QtViewer(RetainedViewer, QWidget):
                     points.append((tuple(screen_all[node]),style))
         surfaces = [(depth, 0, screen, color, appearance) for depth, screen, color, appearance in faces]
         surfaces.extend((depth, 1, screen, None, appearance) for depth, screen, appearance in outlines)
+        surfaces.extend(field_segments)
         # Painter styles repeat across thousands of section facets. Retain
         # exact values for this paint only; geometry, order and draw operations
         # remain unchanged, including fill/outline antialiasing boundaries.
@@ -1222,22 +1298,26 @@ class QtViewer(RetainedViewer, QWidget):
                 if brush_key != Qt.NoBrush:
                     painter.setBrush(Qt.NoBrush)
                     brush_key = Qt.NoBrush
-                style_key = (appearance["line_color"], appearance["line_width"]*pixel_ratio)
+                style_key = (color or appearance["line_color"], appearance["line_width"]*pixel_ratio, color is not None)
                 if pen_key != style_key:
                     pen = pens.get(style_key)
                     if pen is None:
-                        pen=QPen(QColor(style_key[0]),style_key[1]);pens[style_key]=pen
+                        pen=QPen(QColor(style_key[0]),style_key[1])
+                        if style_key[2]:pen.setCapStyle(Qt.FlatCap)
+                        pens[style_key]=pen
                     painter.setPen(pen)
                     pen_key = style_key
                 painter.drawPolyline(polygon)
         if not antialias:
             painter.setRenderHint(QPainter.Antialiasing, True)
         for a,b,appearance in lines:
-            style_key = (appearance["line_color"],appearance["line_width"]*pixel_ratio)
+            style_key = (appearance["line_color"],appearance["line_width"]*pixel_ratio,bool(appearance.get("flat_ends")))
             if pen_key != style_key:
                 pen = pens.get(style_key)
                 if pen is None:
-                    pen=QPen(QColor(style_key[0]),style_key[1]);pens[style_key]=pen
+                    pen=QPen(QColor(style_key[0]),style_key[1])
+                    if style_key[2]:pen.setCapStyle(Qt.FlatCap)
+                    pens[style_key]=pen
                 painter.setPen(pen)
                 pen_key = style_key
             painter.drawLine(QPointF(*a[:2]),QPointF(*b[:2]))
@@ -1258,7 +1338,7 @@ class QtViewer(RetainedViewer, QWidget):
         self._render_hud(self.viewport_size)
         self._hud.painter=None
         self._renderer.frame_count+=1
-        self._renderer.draw_calls=len(faces)+len(lines)+len(points)
+        self._renderer.draw_calls=len(faces)+len(lines)+len(points)+len(field_segments)
         painter.end()
 
 class QtViewerHostAdapter:

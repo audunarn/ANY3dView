@@ -363,10 +363,13 @@ CPU field arrays; GPU/driver allocations are separate from application cache
 accounting. ANYpost accounts its retained display conversion under its reader
 cache ceiling.
 
-GPU Tk and Qt hosts support these line fields. Software hosts explicitly
-refuse mapped element scalar/active fields and node scalar line fields before
-attachment or mutation. Automatic Qt software fallback similarly reports the
-refusal instead of attaching an unsupported field. Opt-in small host checks
+GPU Tk and Qt hosts support these line fields. The Qt software host draws node
+fields along lines that are not mapped to elements, in constant-colour pieces
+within about 6 of 255 levels of the exact colour; nearer surfaces hide them.
+Fields on lines mapped to elements (element scalars, active elements, node
+scalars) are still refused explicitly before attachment or mutation. Automatic
+Qt software fallback similarly reports the refusal instead of attaching an
+unsupported field. Opt-in small host checks
 are `ANY3DVIEW_RUN_BEAM_HOST_TESTS=1 pytest tests/test_beam_hosts.py`.
 
 `MeshHandle.update_scalar_fields(node_scalars=..., element_scalars=...)` validates both scalar domains together before one scalar generation/redraw. An optional `before_publish(candidate)` reservation hook runs after backend acceptance. Validation or reservation refusal preserves the prior mesh and generations; geometry/deformation buffers remain retained. Existing single-domain setters are unchanged.

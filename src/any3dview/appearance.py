@@ -39,6 +39,57 @@ def scalar_color(value,minimum,maximum,colormap=None):
     rgb=[int(round(float(np.interp(t,positions,colors[:,i])))) for i in range(3)]
     return '#'+''.join(f'{c:02x}' for c in rgb)
 
+_LINE_COLOR_STEP=12
+
+def _line_bands(stops):
+    """Positions 0..1 between which a palette changes by at most ``_LINE_COLOR_STEP`` of 255 levels, and its stops."""
+    from .core import parse_color
+    edges=[0.,1.]
+    for (p,first),(q,last) in zip(stops,stops[1:]):
+        change=max(abs(a-b) for a,b in zip(parse_color(first) or (0,0,0),parse_color(last) or (0,0,0)))
+        edges.extend(np.linspace(p,q,max(1,math.ceil(change/_LINE_COLOR_STEP))+1))
+    edges.extend(p for p,_ in stops)
+    return np.unique(np.asarray(edges,dtype=float))
+
+def scalar_line_pieces(start,end,minimum,maximum,colormap=None):
+    """Colours of a field interpolated linearly along lines, as constant-colour pieces.
+
+    ``start`` and ``end`` hold the end values of each line.  Returns ``(line,low,high,colors)`` with one entry per piece, in
+    order along each line: the line's index, the piece's positions 0..1 along it and its colour.  A piece never crosses a
+    colour stop, and the exact colours in it differ from its own by at most about 6 of 255 levels.  A line with an end
+    that has no finite value is one piece with the colour ``None``.
+    """
+    from . import core
+    start,end=np.asarray(start,dtype=float),np.asarray(end,dtype=float)
+    edges=_line_bands(core._active_color_stops if colormap is None else colormap)
+    # Band 0 and the last band are the values outside the range, which keep the end colours.
+    middles=np.concatenate(([0.],0.5*(edges[1:]+edges[:-1]),[1.]))
+    palette=[scalar_color(t,0.,1.,colormap) for t in middles]
+    finite=np.isfinite(start)&np.isfinite(end)
+    if colormap is None and maximum<=minimum+core._EPS:
+        # The same convention as scalar_color for a range without extent.
+        a=b=np.full(len(start),0.5)
+    else:
+        span=max(1e-20,maximum-minimum)
+        a,b=(np.where(finite,(np.where(finite,v,minimum)-minimum)/span,0.) for v in (start,end))
+    # The band edges strictly inside each line, taken in the line's own direction.
+    lowest=np.searchsorted(edges,np.minimum(a,b),side='right')
+    inner=np.maximum(np.searchsorted(edges,np.maximum(a,b),side='left')-lowest,0)
+    line=np.repeat(np.arange(len(start)),inner+1)
+    step=np.arange(len(line))-np.repeat(np.cumsum(inner+1)-(inner+1),inner+1)
+    rising=(b>=a)[line];count=inner[line]
+    slope=np.where(b==a,1.,b-a)[line]
+    def cut(k):
+        index=np.where(rising,k-1,count-k)+lowest[line]
+        inside=(k>0)&(k<=count)
+        position=(edges[np.where(inside,index,0)]-a[line])/slope
+        return np.where(inside,np.clip(position,0.,1.),np.where(k>0,1.,0.))
+    low,high=cut(step),cut(step+1)
+    band=np.searchsorted(edges,a[line]+0.5*(low+high)*(b-a)[line],side='right')
+    keep=(high>low)
+    line,low,high,band=line[keep],low[keep],high[keep],band[keep]
+    return line,low,high,[palette[k] if ok else None for k,ok in zip(band.tolist(),finite[line].tolist())]
+
 def palette_data(colormap=None):
     # Same fixed256-entry LUT as the existing renderer, retainingendpoint clamp.
     colors=[scalar_color(i/255.,0.,1.,colormap) for i in range(256)]

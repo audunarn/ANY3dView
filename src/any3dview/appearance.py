@@ -45,9 +45,13 @@ def _line_bands(stops):
     """Positions 0..1 between which a palette changes by at most ``_LINE_COLOR_STEP`` of 255 levels, and its stops."""
     from .core import parse_color
     edges=[0.,1.]
-    for (p,first),(q,last) in zip(stops,stops[1:]):
+    for index,((p,first),(q,last)) in enumerate(zip(stops,stops[1:])):
         change=max(abs(a-b) for a,b in zip(parse_color(first) or (0,0,0),parse_color(last) or (0,0,0)))
-        edges.extend(np.linspace(p,q,max(1,math.ceil(change/_LINE_COLOR_STEP))+1))
+        bands=max(1,math.ceil(change/_LINE_COLOR_STEP))
+        edges.extend(np.linspace(p,q,bands+1))
+        if index==0 and 0.<p and q>p:
+            # The active colour scale continues its first slope below its first stop.
+            edges.extend(np.linspace(0.,p,min(256,math.ceil(bands*p/(q-p)))+1))
     edges.extend(p for p,_ in stops)
     return np.unique(np.asarray(edges,dtype=float))
 

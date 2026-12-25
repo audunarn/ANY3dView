@@ -102,6 +102,18 @@ def test_an_end_on_a_colour_stop_leaves_no_sliver():
     assert (high - low).min() > 1e-3
 
 
+def test_pieces_with_a_colour_scale_that_starts_above_zero():
+    from any3dview import core
+    before = core._active_color_stops
+    core.set_color_stops(((0.5, "#808080"), (1.0, "#ffffff")))
+    try:
+        (pieces,) = pieces_of([0.0], [1.0], 0.0, 1.0)
+        for low, high, color in pieces:
+            assert np.abs(rgb(color) - [rgb(scalar_color(t, 0.0, 1.0)) for t in (low, high)]).max() <= 7
+    finally:
+        core.set_color_stops(before)
+
+
 def test_painted_line_has_the_field_colours():
     viewer, (handle,) = view(line_mesh([-1.0, 1.0]), scalar_range=(-0.8, 0.8))
     image = paint(viewer)
@@ -162,6 +174,25 @@ def test_edges_of_a_sloping_triangle_are_painted_after_it(far):
         middle = 0.5 * (points[a] + points[b])
         inside = middle + 0.03 * (centre - middle)          # the half of the line's width that lies on the triangle
         assert np.abs(at(viewer, image, inside) - rgb(scalar_color(1.0, 0.0, 1.0))).max() <= 7
+
+
+@pytest.mark.parametrize("remove", ["hidden", "inactive", "cut away"])
+def test_only_painted_triangles_bring_their_edges_forward(remove):
+    # The edge 0-1 is under a lid; the third corner reaches far above the lid.  Without its triangle the edge is hidden.
+    points = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.5, 6.0]])
+    fields = {"active_elements": np.array([False])} if remove == "inactive" else {}
+    mesh = MeshArrays(points, np.array([[0, 1, 2]], dtype=np.uint32), lines=np.array([[0, 1]], dtype=np.uint32),
+                      node_scalars=np.ones(3), **fields)
+    viewer, (handle,) = view(mesh, scalar_range=(0.0, 1.0), two_sided_shell=True)
+    lid = MeshArrays(np.array([[-1.5, -0.5, 1.0], [1.5, -0.5, 1.0], [1.5, 0.5, 1.0], [-1.5, 0.5, 1.0]]),
+                     np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32))
+    viewer.add_mesh_arrays(lid, color="#808080", two_sided_shell=True)
+    if remove == "hidden":
+        viewer._renderer.masks[id(handle)] = {"hidden_elements": (0,)}
+    elif remove == "cut away":
+        viewer.set_section_plane((0.0, 0.0, -1.0), -1.05)            # keeps what is below z = 1.05
+    # On the camera's line of sight to the edge, just on the side without the triangle.
+    assert np.array_equal(at(viewer, paint(viewer), (0.4, -0.02, 0.0)), (128, 128, 128))
 
 
 def test_section_selection_and_hidden_lines():

@@ -10,7 +10,7 @@ on:
         required: false
         type: string
       mesh_ref:
-        description: Optional ANYmesh branch or commit for coordinated dependency changes
+        description: Optional ANYmesher branch or commit for coordinated dependency changes
         required: false
         type: string
 permissions:
@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           peer=$(gh api "repos/audunarn/ANYtk3D/commits/$PEER_REF" --jq .sha)
-          mesh=$(gh api "repos/audunarn/ANYmesh/commits/$MESH_REF" --jq .sha)
+          mesh=$(gh api "repos/audunarn/ANYmesher/commits/$MESH_REF" --jq .sha)
           fem=$(gh api repos/audunarn/ANYfem/commits/HEAD --jq .sha)
           structure=$(gh api repos/audunarn/ANYstructure/commits/HEAD --jq .sha)
           printf 'peer=%s\nmesh=%s\nfem=%s\nstructure=%s\n' "$peer" "$mesh" "$fem" "$structure" | tee -a "$GITHUB_OUTPUT"
@@ -172,7 +172,7 @@ jobs:
         run: |
           geometry=$(gh api repos/audunarn/ANYgeometry/commits/HEAD --jq .sha)
           solver=$(gh api repos/audunarn/ANYfeSolver/commits/HEAD --jq .sha)
-          post=$(gh api repos/audunarn/ANYpost/commits/HEAD --jq .sha)
+          post=$(gh api repos/audunarn/ANYpostFE/commits/HEAD --jq .sha)
           loads=$(gh api repos/audunarn/ANYloads/commits/HEAD --jq .sha)
           printf 'geometry=%s\nsolver=%s\npost=%s\nloads=%s\n' "$geometry" "$solver" "$post" "$loads" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -199,7 +199,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: audunarn/ANYmesh
+          repository: audunarn/ANYmesher
           ref: ${{ needs.resolve.outputs.mesh }}
           path: ANYmesh
           persist-credentials: false
@@ -217,9 +217,9 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          repository: audunarn/ANYpost
+          repository: audunarn/ANYpostFE
           ref: ${{ steps.owners.outputs.post }}
-          path: ANYpost
+          path: ANYpostFE
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -235,7 +235,7 @@ jobs:
       # so install them from source. ANYfem's gui extra pins its own git commits,
       # which would override these checkouts; qt and tk give the same viewers.
       - name: Resolve and install the consumer dependency graph
-        run: python -m pip install -e "./ANY3dView[dev,gpu,geometry]" -e "./ANYtk3D[dev]" -e "./ANYgeometry[planar]" -e ./ANYfeSolver -e ./ANYfeSolver/packages/results -e ./ANYpost -e ./ANYloads -e "./ANYmesh[gui3d]" -e "./ANYfem[dev,qt,tk]" -e "./ANYstructure[dev]"
+        run: python -m pip install -e "./ANY3dView[dev,gpu,geometry]" -e "./ANYtk3D[dev]" -e "./ANYgeometry[planar]" -e ./ANYfeSolver -e ./ANYfeSolver/packages/results -e ./ANYpostFE -e ./ANYloads -e "./ANYmesh[gui3d]" -e "./ANYfem[dev,qt,tk]" -e "./ANYstructure[dev]"
       - name: Consumer viewport contracts
         shell: bash
         run: |

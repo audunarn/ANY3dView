@@ -360,7 +360,7 @@ geometry, topology, displacement, mapping and picking buffers. Only field
 buffers/textures are uploaded. Calculated/archive values stay float64; the
 rendering fields are float32. The added line textures retain no extra converted
 CPU field arrays; GPU/driver allocations are separate from application cache
-accounting. ANYpost accounts its retained display conversion under its reader
+accounting. ANYpostFE accounts its retained display conversion under its reader
 cache ceiling.
 
 GPU Tk and Qt hosts support these line fields. The Qt software host draws node

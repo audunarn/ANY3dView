@@ -15,19 +15,21 @@ Hardware Vulkan is selected on Windows/Linux; Metal on macOS. Actual enumerated
 adapter backend/type/vendor/device are recorded in `diagnostic_snapshot()`.
 Direct3D, OpenGL and CPU adapters are not selected. The GPU performs indexed
 perspective rasterization, field interpolation, deformation and depth testing.
-Finished RGBA pixels are synchronously read back and painted by an ordinary
-QWidget (`bitmap-readback-qwidget`). The copy/readback cost is explicit: no
-zero-copy, performance or freeze-prevention claim is made. Rendercanvas was
-investigated but is not used.
+In the default bitmap mode, finished RGBA pixels are synchronously read back and
+painted by an ordinary QWidget. The copy/readback cost is explicit: no
+zero-copy, performance or freeze-prevention claim is made. Optional
+native presentation uses rendercanvas and keeps scene pixels on the GPU; see
+`RENDERER_ROADMAP.md`.
 
 Indexed `MeshArrays` triangles, GPU screen-space wide lines and point discs support
 uniform colors, face culling, affine transforms, position updates, visibility,
 removal and RGBA capture. Existing camera, scheduler, MeshHandle and CPU semantic
 owner/tag selection services are reused. Fit/orbit/pan/zoom and semantic
 visibility/highlighting work on retained arrays. `integer_picking=False`; CPU
-selection has its existing CPU cost. Gesture hit testing, selection outlines, drag HUD, axes, rulers, labels, legends
+selection has its existing CPU cost. Gesture hit testing, drag HUD, axes, rulers, labels, legends
 and world text reuse shared services. Ordinary Qt QPainter draws these overlays
-on the finished genuine GPU geometry image; geometry is never CPU-rasterized. Right drag orbits, middle drag pans and the
+on the finished genuine GPU geometry image; geometry is never CPU-rasterized.
+Selected-face outlines are drawn on the GPU. Right drag orbits, middle drag pans and the
 wheel zooms; the commercial profile supports left selection. Default click
 radius remains four logical pixels, including outside primitive edges. Settle
 Qt layout before measuring physical-pixel captures or pick distances.
@@ -92,7 +94,8 @@ Enable global shading and per-mesh `lit=True` for shared `Light` directional
 ambient + Lambert + Blinn-Phong response. Light enabled/follow-camera flags,
 world direction, coefficients and shininess follow the shared contract. Shades
 up to1 multiply base RGB; shades above1 blend toward white over the established
-0.5 interval. Unlit meshes and contour colors remain literal. Thin lines stay
+0.5 interval. Unlit meshes keep their literal colors, including
+contours; on lit triangles, lighting is applied after contour coloring. Thin lines stay
 unlit, matching their existing display contract.
 
 Flat normals come from derivatives of the **deformed** world-space surface in
@@ -107,7 +110,8 @@ response. No physical material or new engineering law is inferred.
 
 `face_colors` add and `MeshHandle.update_face_colors` use the shared
 `normalize_face_colors`: strings, integer RGB(A)0..255 and float RGB(A)0..1 are
-accepted; nonopaque per-face alpha refuses before mutation. Face counts resolve
+accepted; per-face alpha that is not 255 after 8-bit rounding is refused before
+mutation. Face counts resolve
 as per-triangle first, otherwise per-element via `triangle_to_element`. Updating
 face colors retains mesh identity, selection metadata and position/index buffers.
 Unknown color-string fallback remains the canonical normalizer's behavior.
@@ -118,7 +122,6 @@ otherwise scalar color overrides when present. Thus a back face with both back
 color and face colors uses scalar color if a scalar field is supplied. Without
 that scalar, the explicit opaque back color is used. `back_color` and
 `two_sided_shell` disable backface culling through the shared admission rule.
-Transparency and stipple remain unsupported.
 
 `set_section_plane(normal,offset,enabled=True)` uses canonical normalized
 `SectionPlane` semantics `normal.dot(world)>=offset`. Triangle/line fragments are
@@ -131,16 +134,18 @@ Light/plane/shading edits write uniforms/policy and do not upload unchanged
 position/index/field buffers. Face-color-only updates write their own storage.
 The renderer uses eight read-only storage bindings within portable WebGPU
 minimum guarantees. New owned buffers participate in existing partial-failure
-cleanup and attempt-all teardown. New scene setters, capture and destroy reject
+cleanup and attempt-all teardown. New scene setters reject
 foreign-thread/closed-viewer access before mutation; retained handle guards remain
-intact. Background producers use the shared thread-safe `submit_update` scheduler
+intact. Call capture only on the owning thread of an open viewer: custom-size
+capture swaps render targets before the render guard runs. `destroy` rejects a
+foreign thread on an open viewer and does nothing on a closed one. Background producers use the shared thread-safe `submit_update` scheduler
 and updates drain on the owning Qt thread.
 
 ## Transparency, primitives, legacy scenes and integration
 
 Per-mesh opacity uses GPU weighted blended order-independent transparency:
-opaque/depth-only depth prepass, opaque color, transparent accumulation/reveal,
-then GPU compositing. The weight is the existing renderer's `1+3*nearness` and
+depth-only geometry first, then opaque color with depth, transparent
+accumulation/reveal and GPU compositing. The weight is the existing renderer's `1+3*nearness` and
 alpha is bounded below1 for weighted accumulation. Transparent input order does
 not determine gross color composition; opaque depth rejects occluded fragments.
 This is the existing approximate weighted OIT doctrine, not exact sorted physical
@@ -178,8 +183,9 @@ Scalar/range/palette/scale/opacity/width/point-size edits preserve unchanged
 position/index storage. Semantic mask changes may rebuild primitive index groups;
 chunk topology/size changes legitimately recreate affected resources. The
 existing partial-allocation cleanup, owner-thread/closed guards and attempt-all
-teardown apply to all new buffers and transparency targets. Qt rendering failures
-emit `render_error`; explicit WebGPU never silently changes to OpenGL/CPU.
+teardown apply to all new buffers and transparency targets. In bitmap mode, Qt
+rendering failures emit `render_error`. In native mode they are recorded in
+`diagnostic_snapshot()` and presentation falls back to bitmap. Explicit WebGPU never silently changes to OpenGL/CPU.
 
 The actual Qt ANYfem integration uses the explicit public route and can exercise
 geometry/mesh/results, construction overlays, stored results and renderer
@@ -220,8 +226,9 @@ remaining-feature and application-integration limits stated above.
 Dependencies: wgpu 0.32.0 (installed Python BSD-2-Clause license), optional
 PySide6 6.10 through the existing LGPL route, and Pillow. Upstream wgpu-native is
 MIT/Apache-2.0; this project does not bundle the wheel/native library. A future
-bundled application requires a full transitive native-notice audit. Investigated
-rendercanvas 2.7.2 has a BSD-2-Clause installed license but is not a dependency.
+bundled application requires a full transitive native-notice audit. wgpu
+itself requires rendercanvas (2.7.2 inspected, BSD-2-Clause), which native
+presentation uses.
 WGSL and Python renderer code here are original project code.
 
 ## Accelerated CPU point selection
@@ -236,7 +243,7 @@ and caches across camera changes. Only surviving compact candidate subsets pass
 through the shared canonical projection, binding and `point_hits` service. Thus
 owners, filters, depth/distance, visibility/order, primitive IDs, chunks, active
 masks, deformation, clipping, wide-line footprints and stipple semantics remain.
-Box/lasso queries and selected outlines retain the full canonical projected index.
+Box/lasso queries retain the full canonical projected index.
 No integer GPU picking or suppressed/deferred selection is claimed.
 
 The Windows Vulkan 60m geometry-only application fixture measured native point
@@ -275,7 +282,7 @@ ao_strength=0.8 (finite 0..2) and ao_radius=24 (finite 1..256 logical pixels).
 Validation precedes state mutation. Library default remains Off. The renderer
 reports requested and effective quality; High becomes Low during camera drag or
 wheel input, with a release/settle redraw returning to High. Strength zero or no
-opaque triangles bypasses all AO passes.
+opaque triangles turns AO off; shadows, when enabled, still run the shared passes.
 
 A single-sample r32float view-depth prepass draws only opaque triangles with the
 same active/clip/stipple admission shader and existing buffers. AO reconstructs
@@ -285,10 +292,10 @@ High full-resolution/sixteen taps. Normal estimates lacking neighbors on either
 screen axis remain neutral. The final composite applies AO to opaque coverage
 before transparency and overlays. No scientific buffers or semantic picking
 contracts are changed. Low/High target sets are pooled per framebuffer size;
-resize destroys the old sets, and close destroys all AO targets and uniform buffers.
+the next active pass at a new size destroys the old sets, and close destroys all AO targets and uniform buffers.
 
 Checks cover an exactly neutral isolated plate, visible contact shading, strength
-zero, radius change, no transparent occluders, interaction refinement/reuse,
+zero, radius change, zero-opacity geometry leaving AO unchanged, interaction refinement/reuse,
 clipping, resize, rejected settings without mutation and lifecycle cleanup.
 ANYfem bypasses AO for numerical result fields, including a modeling preset
 selected while a result contour is on screen.

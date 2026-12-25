@@ -1109,8 +1109,8 @@ class QtViewer(RetainedViewer, QWidget):
     def _software_field_lines(self, mesh, world, mask, appearance, shown):
         """World-space pieces of the lines a node field colours, as on the GPU.
 
-        An edge of a surface is sorted as a whole, together with the ``shown``
-        triangles it belongs to; the pieces of any other line one by one.
+        Also returns which of the ``shown`` triangles have which line as an
+        edge: such a line is painted after the triangles it belongs to.
         """
         values = mesh.node_scalars
         finite = values[np.isfinite(values)]
@@ -1120,7 +1120,6 @@ class QtViewer(RetainedViewer, QWidget):
             values[ends[:,0]], values[ends[:,1]], *limits, appearance.get("colormap"))
         start = world[ends[:,0]]
         along = world[ends[:,1]]-start
-        middle = start+0.5*along
         starts = start[line]+low[:,None]*along[line]
         stops = start[line]+high[:,None]*along[line]
         invalid = appearance["invalid_color"]
@@ -1131,13 +1130,6 @@ class QtViewer(RetainedViewer, QWidget):
         keep = ~np.isin(line, hidden)
         section = self._effective_section
         if section is not None:
-            for index in np.unique(line[keep]):
-                a, b = ends[index]
-                visible = section.clip_segment(Point3D(*world[a]),Point3D(*world[b]))
-                if visible is None:
-                    keep &= line != index
-                else:
-                    middle[index] = 0.5*(np.array(visible[0].to_tuple())+np.array(visible[1].to_tuple()))
             for piece in np.flatnonzero(keep):
                 clipped = section.clip_segment(Point3D(*starts[piece]),Point3D(*stops[piece]))
                 if clipped is None:
@@ -1156,13 +1148,11 @@ class QtViewer(RetainedViewer, QWidget):
         of_triangle = np.repeat(np.repeat(shown,3), repeats)
         of_line = order[np.repeat(low_side, repeats)+np.arange(len(of_triangle))
                         -np.repeat(np.cumsum(repeats)-repeats, repeats)]
-        on_surface = np.isin(np.arange(len(ends)), of_line)
         line = line[keep]
         starts, stops = starts[keep], stops[keep]
-        places = np.where(on_surface[line][:,None], middle[line], 0.5*(starts+stops))
         change = line[1:] != line[:-1]
         first, last = np.append(True, change)[:len(line)], np.append(change, True)[:len(line)]
-        return (starts, stops, places, first, last,
+        return (starts, stops, first, last,
                 [color for color, kept in zip(colors, keep.tolist()) if kept],
                 of_triangle, of_line, line)
 
@@ -1242,10 +1232,10 @@ class QtViewer(RetainedViewer, QWidget):
                     # with the surfaces, so nearer surfaces hide them; an edge
                     # is painted after the triangles it belongs to.
                     if self.show_mesh_lines or not appearance.get("mesh_lines"):
-                        starts, stops, places, first, last, colors, of_triangle, of_line, line = prep.field_lines
+                        starts, stops, first, last, colors, of_triangle, of_line, line = prep.field_lines
                         a_screen, a_visible = self._project_world_points(starts, frame)
                         b_screen, b_visible = self._project_world_points(stops, frame)
-                        depths = (places-frame.origin)@frame.basis[2]
+                        depths = 0.5*(a_screen[:,2]+b_screen[:,2])
                         if len(of_line):
                             nearest = np.full(len(mesh.lines), np.inf)
                             np.minimum.at(nearest, of_line, face_depths[of_triangle])

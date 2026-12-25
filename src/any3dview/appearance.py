@@ -41,17 +41,17 @@ def scalar_color(value,minimum,maximum,colormap=None):
 
 _LINE_COLOR_STEP=12
 
-def _line_bands(stops):
+def _line_bands(stops,active):
     """Positions 0..1 between which a palette changes by at most ``_LINE_COLOR_STEP`` of 255 levels, and its stops."""
-    from .core import parse_color
+    from .core import _EPS,parse_color
     edges=[0.,1.]
     for index,((p,first),(q,last)) in enumerate(zip(stops,stops[1:])):
-        change=max(abs(a-b) for a,b in zip(parse_color(first) or (0,0,0),parse_color(last) or (0,0,0)))
-        bands=max(1,math.ceil(change/_LINE_COLOR_STEP))
-        edges.extend(np.linspace(p,q,bands+1))
-        if index==0 and 0.<p and q>p:
-            # The active colour scale continues its first slope below its first stop.
-            edges.extend(np.linspace(0.,p,min(256,math.ceil(bands*p/(q-p)))+1))
+        changes=[abs(a-b) for a,b in zip(parse_color(first) or (0,0,0),parse_color(last) or (0,0,0))]
+        edges.extend(np.linspace(p,q,max(1,math.ceil(max(changes)/_LINE_COLOR_STEP))+1))
+        if active and index==0:
+            # The active colour scale continues its first slope below its first stop, until each channel is at 0 or 255.
+            steps=np.arange(1,math.ceil(255/_LINE_COLOR_STEP)+1)*_LINE_COLOR_STEP*max(_EPS,q-p)
+            edges.extend(t for change in changes if change for t in p-steps/change if t>0.)
     edges.extend(p for p,_ in stops)
     return np.unique(np.asarray(edges,dtype=float))
 
@@ -65,7 +65,7 @@ def scalar_line_pieces(start,end,minimum,maximum,colormap=None):
     """
     from . import core
     start,end=np.asarray(start,dtype=float),np.asarray(end,dtype=float)
-    edges=_line_bands(core._active_color_stops if colormap is None else colormap)
+    edges=_line_bands(core._active_color_stops if colormap is None else colormap,colormap is None)
     # Band 0 and the last band are the values outside the range, which keep the end colours.
     middles=np.concatenate(([0.],0.5*(edges[1:]+edges[:-1]),[1.]))
     palette=[scalar_color(t,0.,1.,colormap) for t in middles]

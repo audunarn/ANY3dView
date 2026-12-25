@@ -9,7 +9,7 @@ from PySide6.QtGui import QImage, QPainter
 
 from any3dview import MeshArrays, qt
 from any3dview.appearance import scalar_color, scalar_line_pieces
-from any3dview.retained_viewer import RetainedViewer
+from any3dview.retained_viewer import RetainedViewer, _FrameProjection
 
 SIZE = (280, 180)
 NONE = np.empty((0, 3), dtype=np.uint32)
@@ -102,10 +102,11 @@ def test_an_end_on_a_colour_stop_leaves_no_sliver():
     assert (high - low).min() > 1e-3
 
 
-def test_pieces_with_a_colour_scale_that_starts_above_zero():
+@pytest.mark.parametrize("second", [1.0, 0.5005])
+def test_pieces_with_a_colour_scale_that_starts_above_zero(second):
     from any3dview import core
     before = core._active_color_stops
-    core.set_color_stops(((0.5, "#808080"), (1.0, "#ffffff")))
+    core.set_color_stops(((0.5, "#8080c0"), (second, "#ffffc4")))
     try:
         (pieces,) = pieces_of([0.0], [1.0], 0.0, 1.0)
         for low, high, color in pieces:
@@ -193,6 +194,26 @@ def test_only_painted_triangles_bring_their_edges_forward(remove):
         viewer.set_section_plane((0.0, 0.0, -1.0), -1.05)            # keeps what is below z = 1.05
     # On the camera's line of sight to the edge, just on the side without the triangle.
     assert np.array_equal(at(viewer, paint(viewer), (0.4, -0.02, 0.0)), (128, 128, 128))
+
+
+@pytest.mark.parametrize("lid_distance, hidden", [(8.0, True), (12.0, False)])
+def test_an_edge_that_runs_past_the_camera_is_sorted_by_its_visible_part(lid_distance, hidden):
+    # The edge is seen from 10 away to far behind the camera, so its triangle is not painted and its middle is not in view.
+    viewer, _ = view(two_sided_shell=True)
+    viewer.set_top_view()
+    frame = _FrameProjection(viewer)
+    right, up, ahead = np.asarray(frame.basis)
+    eye = np.asarray(frame.origin)
+    end = eye+10.0*ahead
+    points = np.array([end-0.5*right-90.0*ahead, end-0.5*right, end+30.0*right])
+    viewer.add_mesh_arrays(MeshArrays(points, np.array([[0, 1, 2]], dtype=np.uint32),
+                                      lines=np.array([[0, 1]], dtype=np.uint32), node_scalars=np.array([0.0, 1.0, 1.0])),
+                           scalar_range=(0.0, 1.0), two_sided_shell=True, line_width=6.0)
+    corners = [eye+lid_distance*ahead+x*right+y*up for x, y in ((-1.5, -1.0), (0.5, -1.0), (0.5, 1.0), (-1.5, 1.0))]
+    viewer.add_mesh_arrays(MeshArrays(np.array(corners), np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)),
+                           color="#808080", two_sided_shell=True)
+    color = at(viewer, paint(viewer), end-0.5*right-0.3*ahead)
+    assert np.array_equal(color, (128, 128, 128)) == hidden
 
 
 def test_section_selection_and_hidden_lines():

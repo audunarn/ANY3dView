@@ -2347,9 +2347,11 @@ class RetainedViewer:
     def _validate_mesh_support(self, mesh: MeshArrays, *, backend: Optional[str] = None) -> None:
         selected = self.backend_name if backend is None else backend
         if selected != "gpu" and mesh.lines is not None and len(mesh.lines):
-            mapped_fields = mesh.line_to_element is not None and (mesh.element_scalars is not None or mesh.active_elements is not None)
-            if mapped_fields or mesh.node_scalars is not None:
-                raise NotImplementedError(f"{selected} backend does not support mapped line element fields or interpolated line node fields")
+            # The software painter interpolates node fields along unmapped lines.  It has no per-element colour, activity or
+            # visibility for lines, so a field on lines that belong to elements would be drawn wrongly.
+            if mesh.line_to_element is not None and (mesh.element_scalars is not None or mesh.active_elements is not None
+                                                     or mesh.node_scalars is not None):
+                raise NotImplementedError(f"{selected} backend does not support fields on lines mapped to elements")
 
     def add_mesh_arrays(
         self,

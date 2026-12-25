@@ -94,8 +94,8 @@ Enable global shading and per-mesh `lit=True` for shared `Light` directional
 ambient + Lambert + Blinn-Phong response. Light enabled/follow-camera flags,
 world direction, coefficients and shininess follow the shared contract. Shades
 up to1 multiply base RGB; shades above1 blend toward white over the established
-0.5 interval. Unlit meshes keep their literal colors, including
-contours; on lit triangles, lighting is applied after contour coloring. Thin lines stay
+0.5 interval. Unlit meshes bypass surface lighting. On lit
+triangles, lighting is applied after scalar and contour coloring. Thin lines stay
 unlit, matching their existing display contract.
 
 Flat normals come from derivatives of the **deformed** world-space surface in
@@ -184,8 +184,8 @@ position/index storage. Semantic mask changes may rebuild primitive index groups
 chunk topology/size changes legitimately recreate affected resources. The
 existing partial-allocation cleanup, owner-thread/closed guards and attempt-all
 teardown apply to all new buffers and transparency targets. In bitmap mode, Qt
-rendering failures emit `render_error`. In native mode they are recorded in
-`diagnostic_snapshot()` and presentation falls back to bitmap. Explicit WebGPU never silently changes to OpenGL/CPU.
+rendering failures emit `render_error`. Exceptions in the native draw
+callback are recorded in `diagnostic_snapshot()` and schedule a fallback to bitmap. Explicit WebGPU never silently changes to OpenGL/CPU.
 
 The actual Qt ANYfem integration uses the explicit public route and can exercise
 geometry/mesh/results, construction overlays, stored results and renderer

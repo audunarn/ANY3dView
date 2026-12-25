@@ -14,7 +14,7 @@ The renderer requires Vulkan on Windows/Linux and Metal on macOS. It never selec
 
 `set_present_method('bitmap'|'native'|'auto')` uses bitmap by default and for auto. Native is an optional rendercanvas Qt screen-surface prototype. Scene textures remain on the GPU; the same QPainter HUD is uploaded as a separate transparent texture. Explicit native failure reports diagnostics and retains or falls back to bitmap. Native is not promoted automatically: platform, capture/HUD and frame measurements are required. `diagnostic_snapshot()` reports actual method, presentation error and native frame count. The `webgpu` extra installs rendercanvas through wgpu; using it for native presentation stays optional.
 
-ViewerState stores box and display policy additively. Providers and scene geometry remain application-owned and are not serialized. `apply_view_state` refuses a state with caps enabled: apply the state with caps disabled, then enable caps with `set_cut_caps` and the owner's provider. Native presentation is explicitly selected after candidate validation rather than during portable state restoration.
+ViewerState stores box and display policy additively. Providers and scene geometry remain application-owned and are not serialized. `apply_view_state` refuses a state with caps enabled: apply the state with caps disabled, then call `set_cut_caps(hatch=state.cut_caps[1], provider=...)` with the saved state's hatch setting and the owner's provider. Native presentation is explicitly selected after candidate validation rather than during portable state restoration.
 
 Custom capture validates the actual device texture dimension and a 2 GiB temporary
 attachment estimate before detaching the live targets or allocating output. The

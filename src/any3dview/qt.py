@@ -1207,25 +1207,39 @@ class QtViewer(RetainedViewer, QWidget):
                 prep = self._software_chunk_prep(entry, handle, chunk_id, mesh, section)
                 world = prep.world
                 screen_all, visible_all = self._project_world_points(world, frame)
-                triangle_visible = None
-                if section is None and len(mesh.triangles):
-                    triangle_visible = visible_all[np.asarray(mesh.triangles)].all(axis=1)
                 visible_triangles = []
                 face_depths = None if prep.field_lines is None else np.full(len(mesh.triangles), np.inf)
-                for position, index in enumerate(prep.triangles):
-                    if section is not None:
-                        verts = prep.section_polygons[position]
-                        screen, visible = self._project_world_points(verts, frame)
-                        if len(screen)<3 or not visible.all():
-                            continue
-                    else:
-                        if not triangle_visible[index]:
-                            continue
-                        screen = screen_all[mesh.triangles[index]]
-                    visible_triangles.append(index)
-                    faces.append((sum(p[2] for p in screen)/len(screen), screen, prep.colors[position], appearance))
-                    if face_depths is not None:
-                        face_depths[index] = faces[-1][0]
+                complete = section is None and visible_all.all()
+                projected = None
+                if complete and prep.triangles and len(world) <= 3 * len(prep.triangles):
+                    # Reuse one Qt vertex across adjacent fills and outlines.
+                    # Avoid converting a large, mostly hidden mesh this way.
+                    projected = [QPointF(x, y) for x, y, _ in screen_all.tolist()]
+                    z = screen_all[:, 2].tolist()
+                    indices = mesh.triangles[prep.triangles].tolist()
+                    for position, (a, b, c) in enumerate(indices):
+                        depth = (z[a] + z[b] + z[c]) / 3
+                        screen = QPolygonF([projected[a], projected[b], projected[c]])
+                        faces.append((depth, screen, prep.colors[position], appearance))
+                        if face_depths is not None:
+                            face_depths[prep.triangles[position]] = depth
+                else:
+                    if section is None and prep.triangles:
+                        triangle_visible = visible_all[np.asarray(mesh.triangles)].all(axis=1)
+                    for position, index in enumerate(prep.triangles):
+                        if section is not None:
+                            verts = prep.section_polygons[position]
+                            screen, visible = self._project_world_points(verts, frame)
+                            if len(screen)<3 or not visible.all():
+                                continue
+                        else:
+                            if not triangle_visible[index]:
+                                continue
+                            screen = screen_all[mesh.triangles[index]]
+                        visible_triangles.append(index)
+                        faces.append((sum(p[2] for p in screen)/len(screen), screen, prep.colors[position], appearance))
+                        if face_depths is not None:
+                            face_depths[index] = faces[-1][0]
                 if prep.field_lines is not None:
                     # The lines carry the field; plain outlines of the same
                     # edges would hide its colours. Lines are sorted by depth
@@ -1259,12 +1273,17 @@ class QtViewer(RetainedViewer, QWidget):
                             else:
                                 field_segments.append((float(depths[i]), 1, screen, colors[i], appearance))
                 elif self.show_mesh_lines and (appearance.get("mesh_lines") or entry.get("outline_groups") is None):
-                    if section is None and visible_all.all():
+                    if complete:
                         # All admitted triangles are inside near/far: reuse their
                         # exact semantic boundaries and this frame's projection.
-                        segments = ((tuple(screen_all[a]), tuple(screen_all[b]))
-                                    for loop in prep.outline_loops
-                                    for a, b in ([loop] if len(loop) == 2 else zip(loop, (*loop[1:], loop[0]))))
+                        pairs = (edge for loop in prep.outline_loops
+                                 for edge in ([loop] if len(loop) == 2 else zip(loop, (*loop[1:], loop[0]))))
+                        if projected is not None:
+                            outlines.extend(((z[a] + z[b]) / 2, QPolygonF([projected[a], projected[b]]), appearance)
+                                            for a, b in pairs)
+                            segments = ()
+                        else:
+                            segments = ((tuple(screen_all[a]), tuple(screen_all[b])) for a, b in pairs)
                     else:
                         segments = self._surface_outline_segments(entry, chunk_id, mesh, visible_triangles, world, frame)
                     for screen in segments:
@@ -1291,7 +1310,7 @@ class QtViewer(RetainedViewer, QWidget):
         # Keep the software painter's depth ordering: nearer fills must cover
         # more distant boundaries. At equal depth, fill before its own outline.
         for _, kind, screen, color, appearance in sorted(surfaces, key=lambda surface: (-float(f"{surface[0]:.12g}"), surface[1])):
-            polygon = QPolygonF([QPointF(*point[:2]) for point in screen])
+            polygon = screen if isinstance(screen, QPolygonF) else QPolygonF([QPointF(*point[:2]) for point in screen])
             if kind == 0:
                 # Antialiasing each tessellation triangle independently leaves
                 # pale seams where their partially covered edge pixels meet.

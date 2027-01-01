@@ -60,9 +60,14 @@ def render_hud_image(owner,width,height):
 
 
 def create_native_surface(owner):
+    from PySide6.QtGui import QGuiApplication,QImage,QPainter
+    # A virtual Qt window ID is not an OS surface. Passing it to wgpu-native
+    # can abort the process in configure(), before Python can recover.
+    platform = QGuiApplication.platformName()
+    if platform in ("offscreen", "minimal", "minimalegl"):
+        raise RuntimeError(f"Qt {platform} has no native presentation surface")
     from rendercanvas.qt import QRenderWidget
     from ..qt import _InputSurface
-    from PySide6.QtGui import QImage,QPainter
     from PySide6.QtCore import Qt,QTimer
     import numpy as np
 

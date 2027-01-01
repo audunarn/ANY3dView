@@ -2834,12 +2834,16 @@ class RetainedViewer:
                 outline_vertex_ids = original_ids[outline_vertex_ids]
         arrays = MeshArrays(points, triangles, lines=lines, normals=normals)
         active = np.flatnonzero(repetitions)
-        active_bindings = [bindings[int(index)] for index in active]
-        owners = None
-        if any(binding is not None for binding in active_bindings):
-            owners = _repeat_triangle_rows(
-                PackedOwnerTable.from_owners(triangles=active_bindings),
-                repetitions[active], 0 if lines is None else len(lines))
+        if isinstance(bindings, PackedOwnerTable):
+            # The Qt WebGPU retained-face entry point validates one row per
+            # non-degenerate input polygon. Fan expansion stays canonical.
+            polygon_owners = bindings
+        else:
+            active_bindings = [bindings[int(index)] for index in active]
+            polygon_owners = (PackedOwnerTable.from_owners(triangles=active_bindings)
+                              if any(binding is not None for binding in active_bindings) else None)
+        owners = None if polygon_owners is None else _repeat_triangle_rows(
+            polygon_owners, repetitions[active], 0 if lines is None else len(lines))
         colors = None
         if face_colors is not None:
             colors = tuple(np.repeat(np.asarray(face_colors, dtype=object), repetitions))

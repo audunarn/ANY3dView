@@ -171,3 +171,29 @@ def test_painter_state_reuse_reduces_calls_without_changing_draw_operations():
         assert optimized.calls.get(name,0)==reference.calls.get(name,0)
     for name in ('setRenderHint','setPen','setBrush'):
         assert optimized.calls[name]<reference.calls[name]
+
+
+def test_shared_projected_vertices_convert_to_qt_only_once_per_frame(monkeypatch):
+    from _software_painter_reference import reference_paint_software
+    viewer = Viewer()
+    points = np.array([(x, y, .08 * x * y) for y in range(4) for x in range(4)])
+    triangles = [(i, i+1, i+5) for i in range(11) if i % 4 < 3]
+    triangles += [(i, i+5, i+4) for i in range(11) if i % 4 < 3]
+    viewer.add_mesh_arrays(MeshArrays(points, triangles), color="#29ad83",
+                           outline="black", opacity=.65, cull_backface=False)
+    viewer.fit_to_scene()
+    convert = qt.QPointF
+    calls = []
+    def counted(x, y):
+        calls.append((x, y))
+        return convert(x, y)
+    for angle in (10., 47., 80.):
+        viewer.set_view(angle, 35.)
+        calls.clear()
+        with monkeypatch.context() as patcher:
+            patcher.setattr(qt, "QPointF", counted)
+            actual = render(viewer)
+        assert len(calls) == len(points)
+        expected = QImage(280, 180, QImage.Format_RGBA8888)
+        reference_paint_software(viewer, QPainter(expected))
+        assert actual == bytes(expected.constBits())

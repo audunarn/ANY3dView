@@ -269,6 +269,46 @@ def camera_matrix(camera, width, height):
     return projection @ view
 
 
+def _selection_edges(positions, indices, selected_rows):
+    """Three boundary flags per selected triangle, joining split vertices."""
+    selected = indices[selected_rows]
+    # Equality within the selected region is sufficient. Sorting the whole
+    # position array for each hover can dominate rendering a large mesh.
+    if selected.size < len(positions):
+        _, inverse = np.unique(positions[selected.ravel()], axis=0, return_inverse=True)
+        triangles = inverse.reshape(-1, 3)
+    else:
+        _, inverse = np.unique(positions, axis=0, return_inverse=True)
+        triangles = inverse.ravel()[selected]
+    edges = np.sort(triangles[:, [[1, 2], [2, 0], [0, 1]]].reshape(-1, 2), axis=1)
+    _, inverse, counts = np.unique(edges, axis=0, return_inverse=True, return_counts=True)
+    boundary = (counts[inverse] != 2).reshape(-1, 3)
+    return (boundary * np.array([1, 2, 4], dtype=np.uint32)).sum(axis=1, dtype=np.uint32)
+
+
+def _corner_references(topology, indices, element_ids, positions, selected_rows):
+    """Pack directly into the five uint32 attributes consumed by the shader."""
+    triangle = topology == "triangle-list"
+    width = 3 if triangle else 6
+    refs = np.empty((len(indices), width, 5), dtype=np.uint32)
+    refs[:, :, 1] = element_ids[:, None]
+    refs[:, :, 2] = np.arange(len(indices), dtype=np.uint32)[:, None]
+    if triangle:
+        refs[:, :, 0] = indices
+        refs[:, :, 3] = 0
+        if len(selected_rows):
+            refs[selected_rows, :, 3] = _selection_edges(positions, indices, selected_rows)[:, None]
+        refs[:, :, 4] = (0, 1, 2)
+    else:
+        if topology == "line-list":
+            refs[:, :, 0] = indices[:, [0, 0, 1, 0, 1, 1]]
+            refs[:, :, 3] = indices[:, [1, 1, 0, 1, 0, 0]]
+        else:
+            refs[:, :, 0] = refs[:, :, 3] = indices
+        refs[:, :, 4] = (0, 1, 2, 0, 2, 3)
+    return refs.reshape(-1, 5)
+
+
 class WebGPURenderer:
     """Indexed opaque meshes, depth-tested GPU rasterization and RGBA readback.
 
@@ -360,63 +400,92 @@ class WebGPURenderer:
         from ..appearance import palette_data
         key, mesh = id(handle), handle.mesh
         record = self.fields.get(key)
-        shape=(mesh.node_count,mesh.element_count,mesh.triangle_count)
-        if record is not None and record.get("shape")!=shape:
-            self.remove(key);record=None
+        shape = (mesh.node_count, mesh.element_count, mesh.triangle_count)
+        if record is not None and record["shape"] != shape:
+            self.remove(key)
+            record = None
         created = record is None
-        dependency=(id(mesh.positions),id(mesh.displacements),id(mesh.node_scalars),
-                    id(mesh.element_scalars),id(mesh.active_elements),id(mesh.normals),
-                    appearance.get("face_colors"),handle.appearance)
+        colors = appearance.get("face_colors")
+        mapping = mesh.triangle_to_element if colors and len(colors) != mesh.triangle_count else None
+        scalar_key = (id(mesh.node_scalars), id(mesh.element_scalars), handle.appearance.scalar_range)
+        palette_key = handle.appearance.colormap
+        color_key = (colors, id(mapping))
+        dependency = (id(mesh.positions), id(mesh.displacements), scalar_key, id(mesh.active_elements),
+                      palette_key, id(mesh.normals), color_key)
         if not created and record["dependency"] == dependency:
             return record
         if created:
             record = {"buffers": [], "signatures": {}}
         signatures = record["signatures"]
-        try:
+
+        # Prepare only the CPU arrays needed by changed GPU bindings. In
+        # particular, colouring a large surface does not touch its coordinates,
+        # scalar fields, palette or normals. Validate before the first write.
+        pending = {}
+        if created or signatures[0] != id(mesh.positions):
             origin = np.array(mesh.positions[0] if mesh.node_count else [0., 0., 0.], dtype=np.float64)
-            position = np.zeros((max(1,mesh.node_count),4),dtype=np.float32)
-            position[:mesh.node_count,:3] = mesh.positions-origin
-            disp = np.zeros_like(position)
-            displacement_origin = np.zeros(3,dtype=np.float64)
+            position = np.zeros((max(1, mesh.node_count), 4), dtype=np.float32)
+            position[:mesh.node_count, :3] = mesh.positions - origin
+            pending[0] = position, id(mesh.positions)
+        else:
+            origin = record["origin"]
+        if created or signatures[1] != id(mesh.displacements):
+            disp = np.zeros((max(1, mesh.node_count), 4), dtype=np.float32)
+            displacement_origin = np.zeros(3, dtype=np.float64)
             if mesh.displacements is not None and mesh.node_count:
-                displacement_origin = np.array(mesh.displacements[0],dtype=np.float64)
-                disp[:mesh.node_count,:3] = mesh.displacements-displacement_origin
-            mode, bounds, nodes, elements = scalar_payload(mesh,handle.appearance)
-            active = np.ones(max(1,mesh.element_count),dtype=np.uint32)
-            if mesh.active_elements is not None: active[:mesh.element_count] = mesh.active_elements
-            palette = np.ones((256,4),dtype=np.float32)
-            palette[:,:3] = np.frombuffer(palette_data(handle.appearance.colormap),dtype=np.float32).reshape(256,3)
-            normal_values=np.zeros_like(position)
-            if mesh.normals is not None: normal_values[:mesh.node_count,:3]=mesh.normals
-            face_values=np.ones((max(1,mesh.triangle_count),4),dtype=np.float32)
-            colors=appearance.get("face_colors")
+                displacement_origin = np.array(mesh.displacements[0], dtype=np.float64)
+                disp[:mesh.node_count, :3] = mesh.displacements - displacement_origin
+            pending[1] = disp, id(mesh.displacements)
+        else:
+            displacement_origin = record["displacement_origin"]
+        if created or record["scalar_key"] != scalar_key:
+            mode, bounds, nodes, elements = scalar_payload(mesh, handle.appearance)
+            for index, values, source in ((2, nodes, mesh.node_scalars), (3, elements, mesh.element_scalars)):
+                signature = (id(source), bounds)
+                if created or signatures[index] != signature:
+                    pending[index] = values, signature
+        else:
+            mode, bounds = record["mode"], record["bounds"]
+        if created or signatures[4] != id(mesh.active_elements):
+            active = np.ones(max(1, mesh.element_count), dtype=np.uint32)
+            if mesh.active_elements is not None:
+                active[:mesh.element_count] = mesh.active_elements
+            pending[4] = active, id(mesh.active_elements)
+        if created or signatures[5] != palette_key:
+            palette = np.ones((256, 4), dtype=np.float32)
+            palette[:, :3] = np.frombuffer(palette_data(palette_key), dtype=np.float32).reshape(256, 3)
+            pending[5] = palette, palette_key
+        if created or signatures[6] != id(mesh.normals):
+            normals = np.zeros((max(1, mesh.node_count), 4), dtype=np.float32)
+            if mesh.normals is not None:
+                normals[:mesh.node_count, :3] = mesh.normals
+            pending[6] = normals, id(mesh.normals)
+        if created or signatures[7] != color_key:
+            face_values = np.ones((max(1, mesh.triangle_count), 4), dtype=np.float32)
             if colors:
                 from ..face_colors import normalize_face_colors
-                _,rgb=normalize_face_colors(colors)
-                if len(rgb)==mesh.triangle_count: face_values[:mesh.triangle_count,:3]=rgb
-                else:
-                    mapping=np.arange(mesh.triangle_count) if mesh.triangle_to_element is None else mesh.triangle_to_element
-                    face_values[:mesh.triangle_count,:3]=rgb[mapping]
-            data = [position,disp,nodes,elements,active,palette,normal_values,face_values]
-            identity = [id(mesh.positions),id(mesh.displacements),
-                (id(mesh.node_scalars),bounds),(id(mesh.element_scalars),bounds),
-                id(mesh.active_elements),handle.appearance.colormap,id(mesh.normals),colors]
-            for index,(array,signature) in enumerate(zip(data,identity)):
+                _, rgb = normalize_face_colors(colors)
+                if len(rgb) != mesh.triangle_count:
+                    rgb = rgb[np.arange(mesh.triangle_count) if mapping is None else mapping]
+                face_values[:mesh.triangle_count, :3] = rgb
+            pending[7] = face_values, color_key
+
+        try:
+            for index, (array, signature) in pending.items():
                 if created:
-                    buffer = self.device.create_buffer_with_data(data=array,usage=self.wgpu.BufferUsage.STORAGE | self.wgpu.BufferUsage.COPY_DST)
-                    record["buffers"].append(buffer)
-                elif signatures[index] != signature:
-                    self.device.queue.write_buffer(record["buffers"][index],0,array)
-                else: continue
+                    usage = self.wgpu.BufferUsage.STORAGE | self.wgpu.BufferUsage.COPY_DST
+                    record["buffers"].append(self.device.create_buffer_with_data(data=array, usage=usage))
+                else:
+                    self.device.queue.write_buffer(record["buffers"][index], 0, array)
                 signatures[index] = signature
                 if index == 0: self.geometry_uploads += 1
                 elif index == 5: self.palette_updates += 1
                 else: self.field_uploads += 1
-            record.update(shape=shape,origin=origin,displacement_origin=displacement_origin,mode=mode,bounds=bounds,dependency=dependency,
-                # Keep identity dependencies alive: Python object IDs may be
-                # reused after consecutive retained updates before a frame.
-                references=(mesh.positions,mesh.displacements,mesh.node_scalars,
-                    mesh.element_scalars,mesh.active_elements,mesh.triangles,mesh.lines,mesh.normals,mesh.point_indices))
+            record.update(shape=shape, origin=origin, displacement_origin=displacement_origin,
+                          mode=mode, bounds=bounds, scalar_key=scalar_key, dependency=dependency,
+                          # Keep identity dependencies alive across retained updates.
+                          references=(mesh.positions, mesh.displacements, mesh.node_scalars,
+                                      mesh.element_scalars, mesh.active_elements, mesh.normals, mapping))
             self.fields[key] = record
             return record
         except BaseException:
@@ -424,6 +493,10 @@ class WebGPURenderer:
                 for buffer in record["buffers"]:
                     try: buffer.destroy()
                     except Exception: pass
+            else:
+                # A failed later write can leave earlier buffers changed.
+                # Drop dependent draw bindings as well before retrying.
+                self.remove(key)
             raise
 
     def _prepare(self, handle, masks, appearance, highlight):
@@ -434,7 +507,19 @@ class WebGPURenderer:
         created_fields=fields is not previous_fields
         mask_identity = tuple(sorted((name,np.asarray(values).dtype.str,np.asarray(values).shape,np.asarray(values).tobytes()) for name,values in masks.items()))
         styles = tuple(sorted((name,value) for name,value in appearance.items() if name not in {"scalar_range","colormap","face_colors","lit","back_color","opacity","line_width","point_size","point_outline","line_overlay","point_overlay","depth_only","layer","stipple","stipple_phase"}))
-        signature = (id(mesh.triangles),id(mesh.lines),id(mesh.point_indices),mask_identity,handle.selected_elements.tobytes(),styles,highlight,getattr(self,'feature_edges',False))
+        selected_elements = handle.selected_elements
+        masked = bool(len(selected_elements) or any(len(v) for v in masks.values()))
+        feature_lines = (getattr(self, 'feature_edges', False) and appearance.get('mesh_lines')
+                         and mesh.triangles is not None and mesh.lines is not None and not masked)
+        # Position updates can join or split selection seams, or change the
+        # angle between feature faces. Ordinary fields keep the same indices.
+        outlines = (len(selected_elements) or len(masks.get("selected_elements", ()))
+                    or len(masks.get("preselected_elements", ())))
+        dependencies = (mesh.triangles, mesh.lines, mesh.point_indices,
+                        mesh.triangle_to_element, mesh.line_to_element,
+                        mesh.positions if feature_lines or outlines else None)
+        signature = (tuple(map(id, dependencies)), mask_identity, selected_elements.tobytes(),
+                     styles, highlight, bool(feature_lines))
         if key in self.cache and self.cache[key][0] == signature:
             return self.cache[key][2]
         self._drop_draws(key)
@@ -447,49 +532,30 @@ class WebGPURenderer:
                 if indices is None or not len(indices): continue
                 ids = np.arange(len(indices),dtype=np.uint32) if mapping is None else mapping
                 element_ids = ids if topology == "triangle-list" or mapping is not None else np.full(len(indices),0xffffffff,dtype=np.uint32)
-                semantic_ids = ids if suffix == "elements" else np.arange(len(indices))
-                visible = ~np.isin(semantic_ids,masks.get("hidden_"+suffix,()))
-                if (getattr(self,'feature_edges',False) and suffix=='lines' and appearance.get('mesh_lines')
-                        and mesh.triangles is not None and not len(handle.selected_elements)
-                        and not any(len(v) for v in masks.values())):
+                selected_rows = ()
+                if masked:
+                    semantic_ids = ids if suffix == "elements" else np.arange(len(indices))
+                    visible = ~np.isin(semantic_ids,masks.get("hidden_"+suffix,()))
+                    chosen = np.union1d(masks.get("selected_"+suffix,()),masks.get("preselected_"+suffix,()))
+                    if suffix == "elements": chosen = np.union1d(chosen,selected_elements)
+                    selected = np.isin(semantic_ids,chosen)
+                    if suffix=="lines" and mapping is not None:
+                        visible &= ~np.isin(mapping,masks.get("hidden_elements",()))
+                        selected |= np.isin(mapping,np.union1d(selected_elements,np.union1d(masks.get("selected_elements",()),masks.get("preselected_elements",()))))
+                    chosen_rows = visible & selected
+                    if suffix == "elements":
+                        selected_rows = np.flatnonzero(chosen_rows)
+                    groups = ((visible & ~selected, color, False), (chosen_rows, highlight, True))
+                elif feature_lines and suffix == "lines":
                     from .quality import feature_line_mask
-                    visible &= feature_line_mask(mesh.positions,mesh.triangles,indices)
-                chosen = np.union1d(masks.get("selected_"+suffix,()),masks.get("preselected_"+suffix,()))
-                if suffix == "elements": chosen = np.union1d(chosen,handle.selected_elements)
-                selected = np.isin(semantic_ids,chosen)
-                if suffix=="lines" and mapping is not None:
-                    visible &= ~np.isin(mapping,masks.get("hidden_elements",()))
-                    selected |= np.isin(mapping,np.union1d(handle.selected_elements,np.union1d(masks.get("selected_elements",()),masks.get("preselected_elements",()))))
-                # Static corner references point into shared indexed scientific
-                # arrays. Element identity is constant for every primitive.
-                if topology == "triangle-list":
-                    # Mark boundaries of the visible selected region, not fill diagonals.
-                    edge_masks=np.zeros(len(indices),dtype=np.uint32)
-                    selected_rows=np.flatnonzero(visible & selected)
-                    if len(selected_rows):
-                        # Flat/smooth shading can split coincident display vertices.
-                        # Outline geometric boundaries, not those storage seams.
-                        _,outline_vertices=np.unique(mesh.positions,axis=0,return_inverse=True)
-                        triangles=outline_vertices[indices[selected_rows]]
-                        edges=np.sort(triangles[:,[[1,2],[2,0],[0,1]]].reshape(-1,2),axis=1)
-                        _,inverse,counts=np.unique(edges,axis=0,return_inverse=True,return_counts=True)
-                        boundary=(counts[inverse]!=2).reshape(-1,3)
-                        edge_masks[selected_rows]=(boundary*np.array([1,2,4],dtype=np.uint32)).sum(axis=1)
-                    references=np.column_stack((indices.ravel(),np.repeat(element_ids,3),np.repeat(np.arange(len(indices)),3),np.repeat(edge_masks,3),np.tile([0,1,2],len(indices))))
-                    corners=np.arange(indices.size,dtype=np.uint32).reshape(indices.shape)
-                elif topology == "line-list":
-                    nodes=indices[:,[0,0,1,0,1,1]]
-                    others=indices[:,[1,1,0,1,0,0]]
-                    references=np.column_stack((nodes.ravel(),np.repeat(element_ids,6),np.repeat(np.arange(len(indices)),6),others.ravel(),np.tile([0,1,2,0,2,3],len(indices))))
-                    corners=np.arange(len(indices)*6,dtype=np.uint32).reshape(-1,6)
+                    groups = ((feature_line_mask(mesh.positions, mesh.triangles, indices), color, False),)
                 else:
-                    nodes=np.repeat(indices[:,0],6)
-                    references=np.column_stack((nodes,np.repeat(element_ids,6),np.repeat(np.arange(len(indices)),6),nodes,np.tile([0,1,2,0,2,3],len(indices))))
-                    corners=np.arange(len(indices)*6,dtype=np.uint32).reshape(-1,6)
-                references=references.astype(np.uint32)
+                    groups = ((slice(None), color, False),)
+                references = _corner_references(topology, indices, element_ids, mesh.positions, selected_rows)
+                corners = np.arange(len(references), dtype=np.uint32).reshape(len(indices), -1)
                 vertex = self.device.create_buffer_with_data(data=references,usage=self.wgpu.BufferUsage.VERTEX)
                 owned.append(vertex)
-                for admit,tint,is_selected in ((visible & ~selected,color,False),(visible & selected,highlight,True)):
+                for admit,tint,is_selected in groups:
                     data = np.ascontiguousarray(corners[admit].ravel())
                     if not len(data): continue
                     index = self.device.create_buffer_with_data(data=data,usage=self.wgpu.BufferUsage.INDEX)
@@ -502,7 +568,8 @@ class WebGPURenderer:
                     rgb = np.asarray(parse_color(tint),dtype=np.float32)/255
                     draws.append((vertex,index,uniform,bind,len(data),topology,
                         bool(appearance["cull_backface"] and topology=="triangle-list"),rgb,is_selected))
-            self.cache[key] = signature,owned,draws
+            # Hold the identity dependencies through subsequent field updates.
+            self.cache[key] = signature,owned,draws,dependencies
             return draws
         except BaseException:
             for buffer in owned:
@@ -525,7 +592,8 @@ class WebGPURenderer:
             for texture in (self.target, self.depth, getattr(self,"opaque",None), getattr(self,"accumulation",None), getattr(self,"reveal",None)):
                 if texture is not None:
                     texture.destroy()
-            self.target = self.device.create_texture(size=(width, height, 1), format="rgba8unorm", usage=self.wgpu.TextureUsage.RENDER_ATTACHMENT | self.wgpu.TextureUsage.COPY_SRC | self.wgpu.TextureUsage.TEXTURE_BINDING)
+            # wgpu-native reuses its staging buffer for presentation readback.
+            self.target = self.device.create_texture(label="present", size=(width, height, 1), format="rgba8unorm", usage=self.wgpu.TextureUsage.RENDER_ATTACHMENT | self.wgpu.TextureUsage.COPY_SRC | self.wgpu.TextureUsage.TEXTURE_BINDING)
             self.depth = self.device.create_texture(size=(width, height, 1), sample_count=self.samples, format="depth24plus", usage=self.wgpu.TextureUsage.RENDER_ATTACHMENT)
             self.opaque=self.device.create_texture(size=(width,height,1),format="rgba8unorm",usage=self.wgpu.TextureUsage.RENDER_ATTACHMENT|self.wgpu.TextureUsage.TEXTURE_BINDING)
             self.accumulation=self.device.create_texture(size=(width,height,1),format="rgba16float",usage=self.wgpu.TextureUsage.RENDER_ATTACHMENT|self.wgpu.TextureUsage.TEXTURE_BINDING)

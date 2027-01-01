@@ -76,6 +76,66 @@ class _UpdateNotifier(QObject):
         owner._poll_updates()
 
 
+# Most admitted triangles the packed outline fast path converts; larger
+# batches go to the generic algorithm before any array is allocated, which
+# bounds the transient copies (a few int64 arrays of at most this length).
+_PACKED_OUTLINE_MAX_TRIANGLES = 131072
+
+
+def _packed_outline_loops(mesh, triangles, groups=None, vertex_ids=None):
+    """Exact fast path of ``_surface_outline_loops`` for regular batches, else None.
+
+    Admits only the production shape: ``triangles`` is a list of 1..cap
+    Python ints (``_PACKED_OUTLINE_MAX_TRIANGLES``), ``mesh.triangles`` is a
+    plain uint32 ndarray of shape (n, 3) and the mapping (``groups`` or
+    ``mesh.triangle_to_element``), when present, is a plain 1-D integral
+    ndarray of length n. Subclasses and other types are never converted.
+
+    Recognises only (a) consecutive quad-fan pairs (b,b+1,b+2),(b,b+2,b+3)
+    sharing one group, each pair in its own group, whose generic loop is
+    (b,b+1,b+2,b+3); and (b) triangles of distinct vertices, each in its own
+    group, whose generic loop is the sorted vertex triple. Any doubt returns
+    None and the caller uses the generic algorithm.
+    """
+    if vertex_ids is not None:
+        return None
+    # Admission is checked on the cheap Python inputs first, so nothing large
+    # is allocated for oversized, malformed or custom inputs.
+    if (type(triangles) is not list
+            or not (0 < len(triangles) <= _PACKED_OUTLINE_MAX_TRIANGLES)
+            or not all(type(slot) is int for slot in triangles)):
+        return None
+    table = mesh.triangles
+    if (type(table) is not np.ndarray or table.dtype != np.uint32
+            or table.ndim != 2 or table.shape[1] != 3):
+        return None
+    count = len(table)
+    if min(triangles) < 0 or max(triangles) >= count:
+        return None
+    mapping = groups if groups is not None else mesh.triangle_to_element
+    if mapping is not None and (type(mapping) is not np.ndarray or mapping.ndim != 1
+                                or mapping.dtype.kind not in "iu" or len(mapping) != count):
+        return None
+    admitted = np.array(triangles, dtype=np.int64)
+    owner = admitted if mapping is None else mapping[admitted]
+    corners = table[admitted].astype(np.int64)
+    if len(admitted) % 2 == 0:
+        first, second = corners[0::2], corners[1::2]
+        base = first[:, 0]
+        pair_owner = owner[0::2]
+        if ((owner[1::2] == pair_owner).all()
+                and (first[:, 1] == base + 1).all() and (first[:, 2] == base + 2).all()
+                and (second[:, 0] == base).all() and (second[:, 1] == base + 2).all()
+                and (second[:, 2] == base + 3).all()
+                and np.unique(pair_owner).size == len(pair_owner)):
+            return tuple(map(tuple, (base[:, None] + np.arange(4)).tolist()))
+    if ((corners[:, 0] != corners[:, 1]).all() and (corners[:, 1] != corners[:, 2]).all()
+            and (corners[:, 0] != corners[:, 2]).all()
+            and np.unique(owner).size == len(owner)):
+        return tuple(map(tuple, np.sort(corners, axis=1).tolist()))
+    return None
+
+
 class _SoftwareChunkPrep:
     """Camera-invariant retained preparation for one software mesh chunk.
 
@@ -1096,8 +1156,11 @@ class QtViewer(RetainedViewer, QWidget):
         prep = _SoftwareChunkPrep(handle, signature, world, triangles, triangle_colors,
                                    section_polygons, line_segments, line_selected,
                                    points, point_selected)
-        prep.outline_loops = tuple(_surface_outline_loops(
-            mesh, triangles, self._outline_groups(entry, chunk_id, mesh),entry.get("outline_vertex_ids") if chunk_id is None else None))
+        outline_groups = self._outline_groups(entry, chunk_id, mesh)
+        outline_ids = entry.get("outline_vertex_ids") if chunk_id is None else None
+        prep.outline_loops = _packed_outline_loops(mesh, triangles, outline_groups, outline_ids)
+        if prep.outline_loops is None:
+            prep.outline_loops = tuple(_surface_outline_loops(mesh, triangles, outline_groups, outline_ids))
         prep.field_lines = field_lines
         cache = self._software_prep
         cache.pop(key, None)

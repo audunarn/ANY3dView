@@ -38,10 +38,11 @@ class _WebGPUHandle(MeshHandle):
 
     def _validate_chunk(self,mesh):
         from .arrays import MeshArrays
-        from .webgpu.renderer import validate_gpu_mesh,scalar_payload
+        from .webgpu.renderer import validate_gpu_mesh,validate_scalar_payload
         self._check()
         if not isinstance(mesh,MeshArrays):raise TypeError("chunk must be MeshArrays")
-        validate_gpu_mesh(mesh,self.deformation_scale);scalar_payload(mesh,self.appearance)
+        # Admission only: the float32 payload is rebuilt at render time.
+        validate_gpu_mesh(mesh,self.deformation_scale);validate_scalar_payload(mesh,self.appearance)
 
     def add_chunk(self,chunk_id,chunk,**ownership):
         self._validate_chunk(chunk)
@@ -53,30 +54,29 @@ class _WebGPUHandle(MeshHandle):
 
     def _replace(self, field, value, generation):
         from dataclasses import replace
-        from .webgpu.renderer import scalar_payload
+        from .webgpu.renderer import validate_gpu_mesh,validate_scalar_payload
         self._check()
         candidate=replace(self.mesh, **{field:value})
-        from .webgpu.renderer import validate_gpu_mesh
         validate_gpu_mesh(candidate,self.deformation_scale)
-        scalar_payload(candidate,self.appearance)
+        validate_scalar_payload(candidate,self.appearance)
         return super()._replace(field,value,generation)
 
     def update_scalar_fields(self, *, node_scalars=None, element_scalars=None, before_publish=None):
-        from .webgpu.renderer import scalar_payload
+        from .webgpu.renderer import validate_scalar_payload
         def reserve(candidate):
-            scalar_payload(candidate,self.appearance)
+            validate_scalar_payload(candidate,self.appearance)
             if before_publish is not None: before_publish(candidate)
         return super().update_scalar_fields(node_scalars=node_scalars,
             element_scalars=element_scalars,before_publish=reserve)
 
     def update_appearance(self, **changes):
         from .appearance import validated_appearance
-        from .webgpu.renderer import scalar_payload
+        from .webgpu.renderer import validate_scalar_payload
         self._check()
         candidate = validated_appearance(changes.get("scalar_range",self.appearance.scalar_range),
             changes.get("colormap",self.appearance.colormap))
-        scalar_payload(self.mesh,candidate)
-        for _,mesh in self.chunks:scalar_payload(mesh,candidate)
+        validate_scalar_payload(self.mesh,candidate)
+        for _,mesh in self.chunks:validate_scalar_payload(mesh,candidate)
         return super().update_appearance(**changes)
 
     def set_deformation_scale(self, scale):
@@ -490,11 +490,11 @@ class QtWebGPUViewer(QtViewer):
             if options.get(key) and parse_color(options[key]) is None:
                 raise ValueError(f"invalid {key}")
         from .appearance import validated_appearance
-        from .webgpu.renderer import scalar_payload
-        scalar_payload(mesh,validated_appearance(options.get("scalar_range"),options.get("colormap")))
+        from .webgpu.renderer import validate_scalar_payload,_canonical_face_colors
+        # Admission only: the float32 payload is rebuilt at first render.
+        validate_scalar_payload(mesh,validated_appearance(options.get("scalar_range"),options.get("colormap")))
         if options.get("face_colors") is not None:
-            from .face_colors import normalize_face_colors
-            options["face_colors"],_ = normalize_face_colors(options["face_colors"])
+            options["face_colors"]=_canonical_face_colors(options["face_colors"])
         accepted={"color","outline","width","layer","cull_backface","opacity","stipple","back_color","tags","lit","two_sided_shell","face_colors","scalar_range","colormap","invalid_color","owners","owner_resolver","line_color","line_width","point_color","point_outline","point_size","draw_overlay","pickable","depth_only","stipple_phase","_point_overlay","_mesh_outline","_outline_groups","_outline_vertex_ids"}
         unknown=set(options)-accepted
         if unknown:raise TypeError(f"unknown WebGPU appearance options: {sorted(unknown)}")

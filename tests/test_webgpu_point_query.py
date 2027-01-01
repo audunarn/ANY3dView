@@ -56,6 +56,42 @@ class PointQueryTests(unittest.TestCase):
             if plane:self.viewer.set_section_plane(*plane)
             else:self.viewer.clear_section_plane()
             for point in ((160,120),(140,120),(180,100),(10,10)):self.assert_same(*point)
+    def test_outlines_take_ordinals_but_never_enter_point_index(self):
+        # Explicit unpickable overlays and mesh outlines bracket a selectable
+        # line. A depth-only triangle still occludes geometry behind it.
+        viewer = self.viewer
+        corners = np.array([[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.], [0., 0., 0.]])
+        viewer.add_mesh_arrays(MeshArrays(corners, [[0, 1, 2]], lines=[[0, 3], [1, 3]]),
+                               _mesh_outline=True, tags='surface', cull_backface=False)
+        viewer.add_mesh_arrays(MeshArrays(corners + [0., 0., .5], [[0, 1, 2]],
+                                           lines=[[2, 3]], point_indices=[3]),
+                               pickable=False, depth_only=True, cull_backface=False)
+        viewer.add_mesh_arrays(MeshArrays(corners, np.empty((0, 3), dtype=np.uint32), lines=[[3, 2]]),
+                               tags='beam', line_width=9)
+        viewer.fit_to_scene(redraw=False)
+        self.assert_same(160, 120)
+        hits = viewer.query_point(160, 120, radius=3)
+        self.assertTrue(hits)
+        self.assertEqual({hit.primitive for hit in hits}, {0, 6})
+        self.assertEqual(viewer._point_query.candidate_primitives, 3)
+        self.assertEqual(viewer._point_query.projected_primitives, 3)
+        self.assert_same(160, 120, SelectionFilter(key_prefixes=('beam',)))
+        viewer.set_section_plane((1, 0, 0), -.1)
+        self.assert_same(160, 120)
+        viewer.clear_section_plane()
+        viewer.set_visibility_state(VisibilityState(hidden=[SemanticRef('application', 'application', 'surface')]))
+        self.assert_same(160, 120)
+
+    def test_unbound_segments_and_points_alone_have_no_point_candidates(self):
+        viewer = self.viewer
+        mesh = MeshArrays([[-1, -1, 0], [0, 0, 0], [1, 1, 0]], np.empty((0, 3), dtype=np.uint32),
+                          lines=[[0, 1], [1, 2]], point_indices=[1])
+        viewer.add_mesh_arrays(mesh, tags='display-only', pickable=False)
+        viewer.fit_to_scene(redraw=False)
+        self.assert_same(160, 120)
+        self.assertEqual(viewer._point_query.candidate_primitives, 0)
+        self.assertEqual(viewer._point_query.projected_primitives, 0)
+
     def test_large_scene_does_not_construct_full_projection_or_tile_index(self):
         n=161
         positions=np.array([(x,y,0.) for y in np.linspace(-10,10,n) for x in np.linspace(-10,10,n)])

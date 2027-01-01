@@ -168,7 +168,6 @@ def test_sparse_visibility_round_is_one_block_and_builds_tile_arrays_once(monkey
 
 def test_visible_region_queries_use_few_blocks_and_match_scalar_oracle(monkeypatch):
     primitives = _grid()
-    fast = ProjectedSelectionIndex(primitives, 260, 260)
     slow = ScalarIndex(primitives, 260, 260)
     blocks = []
     original = ProjectedSelectionIndex._front_block
@@ -183,11 +182,13 @@ def test_visible_region_queries_use_few_blocks_and_match_scalar_oracle(monkeypat
     for crossing in (True, False):
         blocks.clear()
         rect = (10.0, 10.0, 250.0, 250.0)
+        fast = ProjectedSelectionIndex(primitives, 260, 260)  # cold: front answers are reused across queries
         hits = fast.rectangle_hits(rect, filt, crossing=crossing, depth=SelectionDepth.VISIBLE)
         assert hits == slow.rectangle_hits(rect, filt, crossing=crossing, depth=SelectionDepth.VISIBLE)
         assert hits and len(blocks) <= 4, blocks  # a handful of rounds, not thousands of groups
         assert max(blocks) > 1000  # rounds carry thousands of samples each
     blocks.clear()
+    fast = ProjectedSelectionIndex(primitives, 260, 260)
     hits = fast.polygon_hits(lasso, filt, depth=SelectionDepth.VISIBLE)
     assert hits == slow.polygon_hits(lasso, filt, depth=SelectionDepth.VISIBLE)
     assert hits and len(blocks) <= 4, blocks
@@ -922,3 +923,224 @@ def test_unsafe_primitives_and_points_keep_the_exact_scalar_route(number):
     for point in ((number(60), number(70)), (1e7, 5.0), (float("nan"), 5.0), (float("inf"), 5.0), (60, 70)):
         assert _outcome(lambda: selection._point_in_polygon(point, prepared)) == \
             _outcome(lambda: _old_pip(point, lasso))
+
+
+# ---------------------------------------------------------------------------
+# Front answers reused across distinct gestures (bounded, per index, one filter).
+# ---------------------------------------------------------------------------
+
+def _count_front_samples(monkeypatch):
+    """Samples handed to the batched front query, one entry per call."""
+    seen = []
+    original = ProjectedSelectionIndex._front_many
+
+    def counting(self, points, *args, **kwargs):
+        seen.append(len(points))
+        return original(self, points, *args, **kwargs)
+
+    monkeypatch.setattr(ProjectedSelectionIndex, "_front_many", counting)
+    return seen
+
+
+def _visible(index, rect, selection_filter=None, crossing=True):
+    return index.rectangle_hits(rect, selection_filter or SelectionFilter(), crossing=crossing,
+                                depth=SelectionDepth.VISIBLE)
+
+
+RECT_A = (9.0, 9.0, 130.0, 130.0)
+RECT_B = (40.0, 40.0, 160.0, 160.0)  # overlaps A, but is not the same gesture
+
+
+def test_overlapping_gestures_do_less_front_work_and_keep_the_results(monkeypatch):
+    primitives = _grid(columns=20, rows=20)
+    slow = ScalarIndex(primitives, 260, 260)
+    expected_a, expected_b = _visible(slow, RECT_A), _visible(slow, RECT_B)
+    lasso = ((12.0, 9.0), (150.0, 30.0), (130.0, 140.0), (30.0, 120.0), (5.0, 60.0))
+    expected_lasso = slow.polygon_hits(lasso, SelectionFilter(), depth=SelectionDepth.VISIBLE)
+    seen = _count_front_samples(monkeypatch)
+    cold = ProjectedSelectionIndex(primitives, 260, 260)
+    assert _visible(cold, RECT_B) == expected_b
+    cold_work = sum(seen)
+    assert cold_work > 0
+    del seen[:]
+    warm = ProjectedSelectionIndex(primitives, 260, 260)
+    assert _visible(warm, RECT_A) == expected_a
+    first = sum(seen)
+    assert first > 0
+    del seen[:]
+    assert _visible(warm, RECT_B) == expected_b
+    assert 0 < sum(seen) < cold_work  # shared samples were not asked again, new ones were
+    assert warm._front_memo
+    del seen[:]
+    assert _visible(warm, RECT_B) == expected_b and _visible(warm, RECT_A) == expected_a
+    assert not seen  # everything is now known
+    assert _visible(warm, RECT_B, crossing=False) == _visible(slow, RECT_B, crossing=False)
+    assert warm.polygon_hits(lasso, SelectionFilter(), depth=SelectionDepth.VISIBLE) == expected_lasso
+    assert len(warm._front_memo) <= ProjectedSelectionIndex._FRONT_MEMO_ENTRIES == 16384
+
+
+def test_memo_answers_are_the_reference_answers():
+    primitives = _scene(11)
+    index = ProjectedSelectionIndex(primitives, 256, 200, tile_size=8)
+    filt = SelectionFilter()
+    for rect in ((5.0, 7.0, 240.0, 190.0), (20.0, 20.0, 200.0, 150.0), (0.0, 0.0, 256.0, 200.0)):
+        for crossing in (True, False):
+            _visible(index, rect, filt, crossing)
+    assert index._front_memo
+    for key, front in index._front_memo.items():
+        _kind_x, x, _kind_y, y = key
+        assert front == index._front_reference((x, y), 0.75, filt)
+
+
+def test_changed_filters_hold_one_configuration_and_keep_parity():
+    primitives = _grid(columns=20, rows=20)
+    fast = ProjectedSelectionIndex(primitives, 260, 260)
+    slow = ScalarIndex(primitives, 260, 260)
+    faces = SelectionFilter(kinds=frozenset({FACE}))
+    prefixed = SelectionFilter(key_prefixes=("q1",))
+    everything = SelectionFilter()
+    for filt in (everything, faces, prefixed, everything, prefixed, faces, SelectionFilter(kinds=frozenset({FACE}))):
+        for rect in (RECT_A, RECT_B):
+            assert _visible(fast, rect, filt) == _visible(slow, rect, filt)
+            assert fast._front_memo_config[:2] == (filt.kinds, filt.key_prefixes)
+    # An equal filter keeps the entries; a different one drops them before it stores its own.
+    fast._front_memo_config = None
+    fast._front_memo.clear()
+    _visible(fast, RECT_A, faces)
+    kept = dict(fast._front_memo)
+    _visible(fast, RECT_A, SelectionFilter(kinds=frozenset({FACE})))
+    assert fast._front_memo == kept
+    _visible(fast, RECT_A, prefixed)
+    assert fast._front_memo_config[1] == ("q1",) and fast._front_memo_config[0] == frozenset()
+    assert fast._front_memo  # rebuilt for the new configuration only
+    for key, front in fast._front_memo.items():
+        assert front == fast._front_reference((key[1], key[3]), 0.75, prefixed)
+
+
+def test_indexes_never_share_or_retain_front_answers(monkeypatch):
+    primitives = _grid(columns=20, rows=20)
+    first = ProjectedSelectionIndex(primitives, 260, 260)
+    second = ProjectedSelectionIndex(primitives, 260, 260)
+    _visible(first, RECT_A)
+    assert first._front_memo and not second._front_memo and first._front_memo is not second._front_memo
+    seen = _count_front_samples(monkeypatch)
+    _visible(second, RECT_A)
+    assert sum(seen) > 0  # the other index's answers are not used
+    # A replacement index (new primitives, same shape) starts empty and answers for itself.
+    moved = [ProjectedPrimitive(p.index, p.shape, tuple((x + 1.0, y) for x, y in p.points), p.depths, p.binding,
+                                layer=p.layer, radius=p.radius) for p in primitives]
+    replaced = ProjectedSelectionIndex(moved, 260, 260)
+    assert not replaced._front_memo
+    assert _visible(replaced, RECT_A) == _visible(ScalarIndex(moved, 260, 260), RECT_A)
+    # The memo is tied to the primitive tuple it was filled for.
+    filt = SelectionFilter()
+    assert first._front_memo_for(filt) is first._front_memo and first._front_memo
+    first.primitives = tuple(list(first.primitives))  # an equal but different tuple object
+    assert first._front_memo_for(filt) is first._front_memo and not first._front_memo
+
+
+@pytest.mark.parametrize("capacity", (1, 40, 300))
+def test_front_memo_is_bounded(monkeypatch, capacity):
+    monkeypatch.setattr(ProjectedSelectionIndex, "_FRONT_MEMO_ENTRIES", capacity)
+    primitives = _grid(columns=20, rows=20)
+    fast = ProjectedSelectionIndex(primitives, 260, 260)
+    slow = ScalarIndex(primitives, 260, 260)
+    for rect in (RECT_A, RECT_B, (60.0, 20.0, 200.0, 100.0), (0.0, 0.0, 260.0, 260.0)):
+        for crossing in (True, False):
+            assert _visible(fast, rect, crossing=crossing) == _visible(slow, rect, crossing=crossing)
+            assert len(fast._front_memo) <= capacity
+    # Batches that alone exceed the bound bypass the memo; smaller ones clear it when it would overflow.
+    filt = SelectionFilter()
+    samples = [(10.5 + 0.5 * i, 20.25) for i in range(capacity + 1)]
+    needed = {selection._sample_key(p): p for p in samples}
+    before = dict(fast._front_memo)
+    assert fast._fronts_keyed(needed, filt) == [fast._front_reference(p, 0.75, filt) for p in samples]
+    assert fast._front_memo == before
+    for start in range(0, 3 * capacity, max(1, capacity // 2)):
+        part = {selection._sample_key(p): p for p in ((11.5 + 0.25 * (start + i), 33.5) for i in range(capacity))}
+        assert fast._fronts_keyed(part, filt) == [fast._front_reference(p, 0.75, filt) for p in part.values()]
+        assert len(fast._front_memo) <= capacity
+
+
+def test_unusual_samples_are_never_stored_and_answer_like_the_reference():
+    index = ProjectedSelectionIndex(_grid(columns=10, rows=10), 260, 260)
+    filt = SelectionFilter()
+    samples = [(0.0, 5.0), (10.0, 0.0), (np.float64(10.0), 12.0), (np.float32(11.5), 12.5), (True, 9.0),
+               (1e7, 3.0), (10.5, 12.5), (3, 4), (4.5, 9)]
+    needed = {selection._sample_key(p): p for p in samples}
+    assert len(needed) == len(samples)
+    expected = [index._front_reference(p, 0.75, filt) for p in samples]
+    assert index._fronts_keyed(needed, filt) == expected
+    assert set(index._front_memo) == {selection._sample_key(p) for p in ((10.5, 12.5), (3, 4), (4.5, 9))}
+    assert index._fronts_keyed(needed, filt) == expected  # hits plus the same unstored misses
+    nan = {selection._sample_key(p): p for p in ((float("nan"), 5.0), (10.5, 12.5))}
+    assert _outcome(lambda: index._fronts_keyed(nan, filt)) == \
+        _outcome(lambda: [index._front_reference(p, 0.75, filt) for p in nan.values()])
+    assert not selection._memoizable(selection._sample_key((float("nan"), 1.0)))
+    assert not selection._memoizable(selection._sample_key((-0.0, 1.0)))
+    assert not selection._memoizable(selection._sample_key((1.0, 2.0, 3.0)))
+    assert selection._memoizable(selection._sample_key((1.0, -2)))
+
+
+def test_empty_and_uncached_paths_do_no_front_work_or_retention(monkeypatch):
+    primitives = _grid(columns=10, rows=10)
+    index = ProjectedSelectionIndex(primitives, 260, 260)
+    seen = _count_front_samples(monkeypatch)
+    assert index._fronts_keyed({}, SelectionFilter()) == []
+    assert _visible(index, (1000.0, 1000.0, 1010.0, 1010.0)) == ()
+    assert not seen and not index._front_memo
+    # Through queries, point queries and a missing filter never touch the memo.
+    index.rectangle_hits(RECT_A, SelectionFilter(), crossing=True, depth=SelectionDepth.THROUGH)
+    index.point_hits(20.0, 20.0, SelectionFilter())
+    assert not index._front_memo and not seen
+    assert index._fronts_keyed({selection._sample_key((20.5, 20.5)): (20.5, 20.5)}, None) == \
+        [index._front_reference((20.5, 20.5))]
+    assert not index._front_memo
+
+
+def test_custom_filters_and_subclasses_observe_every_query():
+    primitives = _grid(columns=20, rows=20)
+    slow = ScalarIndex(primitives, 260, 260)
+
+    class Custom(SelectionFilter):
+        calls = 0
+
+        def accepts(self, owner):
+            type(self).calls += 1
+            return super().accepts(owner)
+
+    filt = Custom(kinds=frozenset({FACE}))
+    plain = ProjectedSelectionIndex(primitives, 260, 260)
+    for _ in range(2):
+        assert _visible(plain, RECT_A, filt) == _visible(slow, RECT_A, filt)
+    assert not plain._front_memo and plain._front_memo_config is None
+
+    many, fronts = [], []
+
+    class ManyOverride(ProjectedSelectionIndex):
+        def _front_many(self, points, radius=0.75, selection_filter=None):
+            many.append(len(points))
+            return super()._front_many(points, radius, selection_filter)
+
+    class FrontsOverride(ProjectedSelectionIndex):
+        def _fronts(self, points, selection_filter):
+            fronts.append(len(points))
+            return super()._fronts(points, selection_filter)
+
+    for cls, record in ((ManyOverride, many), (FrontsOverride, fronts)):
+        index = cls(primitives, 260, 260)
+        assert _visible(index, RECT_A) == _visible(slow, RECT_A)
+        once = list(record)
+        assert once and not index._front_memo
+        assert _visible(index, RECT_A) == _visible(slow, RECT_A)
+        assert record == once + once  # the second identical query is observed in full
+    # An instance-level replacement is honoured as well.
+    patched = ProjectedSelectionIndex(primitives, 260, 260)
+    instance_calls = []
+    patched._fronts = lambda points, selection_filter: (
+        instance_calls.append(len(points)) or ProjectedSelectionIndex._fronts(patched, points, selection_filter))
+    for _ in range(2):
+        assert _visible(patched, RECT_A) == _visible(slow, RECT_A)
+    assert instance_calls and len(instance_calls) % 2 == 0
+    assert instance_calls[:len(instance_calls) // 2] == instance_calls[len(instance_calls) // 2:]
+    assert not patched._front_memo

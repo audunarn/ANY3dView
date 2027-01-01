@@ -627,6 +627,33 @@ def _sample_key(sample: Point2) -> Tuple[object, ...]:
     return tuple((type(value), value) for value in sample)
 
 
+_ABSENT = object()
+# Front-query methods whose override (on the class or the instance) keeps every
+# visibility sample going through the override: the cross-gesture memo is then off.
+_FRONT_HOOKS = (
+    "_fronts", "_front_primitive_at", "_front_many", "_front_block", "_front_scan",
+    "_front_reference", "_front_geometry", "_tile_csr", "_opaque", "_rank",
+    "_front_exact_only", "_indices_for_rect",
+)
+
+
+def _memoizable(key: Tuple[object, ...]) -> bool:
+    """True for a :func:`_sample_key` of plain, finite, nonzero int/float pixels.
+
+    Zero is excluded so that ``0.0`` and ``-0.0`` (equal keys) are never merged,
+    and NaN fails the comparisons.  Numpy scalars and other types never match.
+    """
+    if len(key) != 4:
+        return False
+    kind_x, x, kind_y, y = key
+    return (
+        (kind_x is float or kind_x is int)
+        and (kind_y is float or kind_y is int)
+        and 0.0 < abs(x) <= 1.0e6
+        and 0.0 < abs(y) <= 1.0e6
+    )
+
+
 class ProjectedSelectionIndex:
     """Spatial index and deterministic screen-space selection queries."""
 
@@ -667,6 +694,10 @@ class ProjectedSelectionIndex:
         # cost in candidate-id units, bounded by ``_FRONT_CACHE_IDS``.
         self._front_fine: Dict[str, np.ndarray] = {}
         self._front_retained = 0
+        # Cross-gesture memo of front answers (radius 0.75) for one exact
+        # built-in filter configuration; see ``_fronts_keyed``.
+        self._front_memo: Dict[Tuple[object, ...], Optional[int]] = {}
+        self._front_memo_config: Optional[Tuple[object, ...]] = None
 
     def _build(self) -> None:
         max_x = max(0, (self.width - 1) // self.tile_size)
@@ -735,6 +766,8 @@ class ProjectedSelectionIndex:
     _FRONT_BLOCK = 1 << 19
     # Distinct selection filters whose opacity masks are retained.
     _FRONT_FILTER_MASKS = 8
+    # Most visibility samples whose front answers are remembered across queries.
+    _FRONT_MEMO_ENTRIES = 16384
 
     def _front_exact_only(self) -> bool:
         """True when screened queries cannot reproduce the scalar order.
@@ -1130,6 +1163,77 @@ class ProjectedSelectionIndex:
             ]
         return self._front_many(points, selection_filter=selection_filter)
 
+    def _front_memo_for(
+        self, selection_filter: Optional[SelectionFilter]
+    ) -> Optional[Dict[Tuple[object, ...], Optional[int]]]:
+        """The memo for ``selection_filter``, or None when memoising is unsafe.
+
+        Only an exact built-in :class:`SelectionFilter` of plain strings, on an
+        index whose front methods are all the base ones, is memoised.  The memo
+        holds one filter configuration for one primitive tuple and canvas: any
+        other configuration, or a replaced primitive tuple, empties it first.
+        """
+        if type(selection_filter) is not SelectionFilter:
+            return None
+        kinds, prefixes = selection_filter.kinds, selection_filter.key_prefixes
+        if type(kinds) is not frozenset or type(prefixes) is not tuple:
+            return None
+        if any(type(value) is not str for value in kinds) or any(
+            type(value) is not str for value in prefixes
+        ):
+            return None
+        own, cls = self.__dict__, type(self)
+        for name in _FRONT_HOOKS:
+            if name in own or getattr(cls, name) is not getattr(ProjectedSelectionIndex, name):
+                return None
+        config = self._front_memo_config
+        if (
+            config is None
+            or config[0] != kinds
+            or config[1] != prefixes
+            or config[2] is not self.primitives
+            or config[3:] != (self.width, self.height, self.tile_size)
+        ):
+            self._front_memo.clear()
+            self._front_memo_config = (
+                kinds, prefixes, self.primitives, self.width, self.height, self.tile_size
+            )
+        return self._front_memo
+
+    def _fronts_keyed(
+        self, needed: Dict[Tuple[object, ...], Point2], selection_filter: SelectionFilter
+    ) -> List[Optional[int]]:
+        """:meth:`_fronts` of ``needed.values()``, reusing earlier answers.
+
+        ``needed`` maps :func:`_sample_key` keys to their samples.  Answers for
+        plain pixels are remembered (at most ``_FRONT_MEMO_ENTRIES``) and only
+        unseen samples reach :meth:`_fronts`, whose answers for a sample do not
+        depend on the rest of its batch.  Everything else, including every
+        override or custom filter, goes straight to :meth:`_fronts`.
+        """
+        samples = list(needed.values())
+        memo = self._front_memo_for(selection_filter)
+        if memo is None or len(samples) > self._FRONT_MEMO_ENTRIES:
+            return self._fronts(samples, selection_filter)
+        if not samples:
+            return []
+        get = memo.get
+        results = [get(key, _ABSENT) for key in needed]
+        missing = [position for position, front in enumerate(results) if front is _ABSENT]
+        if missing:
+            fresh = self._fronts([samples[position] for position in missing], selection_filter)
+            keys = list(needed)
+            stored = []
+            for position, front in zip(missing, fresh):
+                results[position] = front
+                if _memoizable(keys[position]):
+                    stored.append((keys[position], front))
+            if stored:
+                if len(memo) + len(stored) > self._FRONT_MEMO_ENTRIES:
+                    memo.clear()
+                memo.update(stored)
+        return results
+
     def _visible_owners(
         self,
         owners: Dict[str, Sequence[int]],
@@ -1170,7 +1274,7 @@ class ProjectedSelectionIndex:
                 for _index, sample, sample_key in items:
                     if sample_key not in fronts and sample_key not in needed:
                         needed[sample_key] = sample
-            fronts.update(zip(needed, self._fronts(list(needed.values()), selection_filter)))
+            fronts.update(zip(needed, self._fronts_keyed(needed, selection_filter)))
             for key, items in batch.items():
                 for index, sample, sample_key in items:
                     if sample_key in fronts:

@@ -6,11 +6,11 @@ for building projected primitives from their retained or compiled scenes.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from enum import Enum
-from heapq import merge
 import math
-from itertools import islice
+from itertools import chain, islice
 from typing import Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -259,12 +259,197 @@ def _point_distance_to_segment(point: Point2, start: Point2, end: Point2) -> flo
     return math.hypot(px - (ax + parameter * dx), py - (ay + parameter * dy))
 
 
+# A long lasso is prepared once per query (``_prepare_lasso``) so that the exact
+# scalar tests below only visit the edges that can matter.  Everything skipped is
+# at least ``_LASSO_MARGIN`` away, far beyond the 1e-7 edge and 1e-9 orientation
+# tolerances and the rounding of float64 arithmetic at ``_LASSO_LIMIT``; the
+# exact functions still decide every edge that is visited.
+_LASSO_LIMIT = 1.0e6
+_LASSO_MARGIN = 1.0e-3
+_LASSO_MIN_VERTICES = 8
+_LASSO_SLABS = 64
+_PLAIN_NUMBERS = (float, int)
+
+
+def _plain_box(points: Sequence[Point2]) -> Optional[Rect]:
+    """Bounding box of plain, finite coordinates within the lasso limit, else None."""
+
+    limit = _LASSO_LIMIT
+    low_x = low_y = limit
+    high_x = high_y = -limit
+    for point in points:
+        try:
+            x, y = point
+        except (TypeError, ValueError):
+            return None
+        if type(x) not in _PLAIN_NUMBERS or type(y) not in _PLAIN_NUMBERS:
+            return None
+        if not (-limit <= x <= limit and -limit <= y <= limit):  # also rejects NaN
+            return None
+        if x < low_x:
+            low_x = x
+        if x > high_x:
+            high_x = x
+        if y < low_y:
+            low_y = y
+        if y > high_y:
+            high_y = y
+    if high_x < low_x:
+        return None
+    return low_x, low_y, high_x, high_y
+
+
+def _slab(y: float, low: float, scale: float, last: int) -> int:
+    slab = int((y - low) * scale)
+    return 0 if slab < 0 else last if slab > last else slab
+
+
+class _LassoPolygon(tuple):
+    """Lasso vertices (equal to the plain tuple) with a conservative edge index.
+
+    ``buckets`` hold, per horizontal slab, the edges whose margin-padded
+    bounding box reaches the slab: ``(x0, x1, y0, y1, start, end)`` with the
+    edge oriented as in the scalar loops.  Built per query, never retained.
+    """
+
+    def near(self, x: float, y: float):
+        """Edges that can affect containment of ``(x, y)``; None if unsafe."""
+
+        if type(x) not in _PLAIN_NUMBERS or type(y) not in _PLAIN_NUMBERS:
+            return None
+        if not (-_LASSO_LIMIT <= x <= _LASSO_LIMIT and -_LASSO_LIMIT <= y <= _LASSO_LIMIT):
+            return None
+        if y < self.low - _LASSO_MARGIN or y > self.high + _LASSO_MARGIN:
+            return ()
+        return self.buckets[_slab(y, self.low, self.scale, self.last)]
+
+    def edges_cross(self, start: Point2, end: Point2) -> bool:
+        """Exact ``_segments_intersect`` against the edges near a segment."""
+
+        sx0, sx1 = (start[0], end[0]) if start[0] <= end[0] else (end[0], start[0])
+        sy0, sy1 = (start[1], end[1]) if start[1] <= end[1] else (end[1], start[1])
+        for slab in range(
+            _slab(sy0, self.low, self.scale, self.last),
+            _slab(sy1, self.low, self.scale, self.last) + 1,
+        ):
+            for x0, x1, y0, y1, first, second in self.buckets[slab]:
+                if (
+                    sx1 >= x0 and sx0 <= x1 and sy1 >= y0 and sy0 <= y1
+                    and _segments_intersect(start, end, first, second)
+                ):
+                    return True
+        return False
+
+    def crosses(self, primitive: ProjectedPrimitive) -> Optional[bool]:
+        """``_primitive_crosses_polygon`` for a line or polygon; None if unsafe."""
+
+        points = primitive.points
+        box = _plain_box(points)
+        if box is None:
+            return None
+        margin = _LASSO_MARGIN
+        x0, y0, x1, y1 = box
+        lx0, ly0, lx1, ly1 = self.box
+        if x1 < lx0 - margin or x0 > lx1 + margin or y1 < ly0 - margin or y0 > ly1 + margin:
+            return False
+        if primitive.shape == "segment":
+            start, end = points[0], points[1]
+            return (
+                _point_in_polygon(start, self)
+                or _point_in_polygon(end, self)
+                or self.edges_cross(start, end)
+            )
+        if any(_point_in_polygon(point, self) for point in points):
+            return True
+        ys = self.ys
+        for position in range(bisect_left(ys, y0 - margin), bisect_right(ys, y1 + margin)):
+            vertex = self.by_y[position]
+            if x0 - margin <= vertex[0] <= x1 + margin and _point_in_polygon(vertex, points):
+                return True
+        return any(
+            self.edges_cross(points[index - 1], points[index]) for index in range(len(points))
+        )
+
+
+def _prepare_lasso(polygon: Tuple[Point2, ...]) -> Tuple[Point2, ...]:
+    """``polygon`` with a slab index, or unchanged when it is short or unsafe.
+
+    Only plain finite coordinates within ``_LASSO_LIMIT`` are indexed.  The
+    number of bucket entries is bounded by ``16 * len(polygon)``: wide edges
+    make the slabs coarser, down to a single slab.
+    """
+
+    count = len(polygon)
+    box = _plain_box(polygon) if count >= _LASSO_MIN_VERTICES else None
+    if box is None:
+        return polygon
+    margin = _LASSO_MARGIN
+    low, high = box[1], box[3]
+    edges = []
+    previous = polygon[-1]
+    for current in polygon:
+        edges.append((
+            min(previous[0], current[0]) - margin, max(previous[0], current[0]) + margin,
+            min(previous[1], current[1]) - margin, max(previous[1], current[1]) + margin,
+            previous, current,
+        ))
+        previous = current
+    height = high - low
+    slabs = min(_LASSO_SLABS, count // 2) if height >= margin else 1
+    while True:
+        last = slabs - 1
+        scale = slabs / height if slabs > 1 else 0.0
+        # Count first, stopping as soon as the bound is exceeded, so that no
+        # bucket entry beyond ``16 * count`` is ever allocated.
+        spans = []
+        entries = 0
+        for edge in edges:
+            first = _slab(edge[2], low, scale, last)
+            final = _slab(edge[3], low, scale, last)
+            entries += final - first + 1
+            if slabs > 1 and entries > 16 * count:
+                break
+            spans.append((first, final))
+        if slabs > 1 and entries > 16 * count:
+            slabs //= 2
+            continue
+        buckets: List[list] = [[] for _ in range(slabs)]
+        for edge, (first, final) in zip(edges, spans):
+            for slab in range(first, final + 1):
+                buckets[slab].append(edge)
+        break
+    prepared = _LassoPolygon(polygon)
+    prepared.box, prepared.low, prepared.high = box, low, high
+    prepared.scale, prepared.last, prepared.buckets = scale, last, buckets
+    prepared.by_y = sorted(polygon, key=lambda vertex: vertex[1])
+    prepared.ys = [vertex[1] for vertex in prepared.by_y]
+    return prepared
+
+
 def _point_in_polygon(point: Point2, polygon: Sequence[Point2]) -> bool:
     """Even/odd containment with boundary points treated as inside."""
 
     if len(polygon) < 3:
         return False
     x, y = point
+    if type(polygon) is _LassoPolygon:
+        near = polygon.near(x, y)
+        if near is not None:
+            # Edges left of the point or not reaching its row neither touch
+            # it (1e-7) nor toggle the parity; the rest run the exact loop.
+            inside = False
+            for _left, right, top, bottom, previous, current in near:
+                if right < x or y < top or y > bottom:
+                    continue
+                if _point_distance_to_segment(point, previous, current) <= 1.0e-7:
+                    return True
+                x1, y1 = previous
+                x2, y2 = current
+                if (y1 > y) != (y2 > y):
+                    crossing_x = x1 + (y - y1) * (x2 - x1) / (y2 - y1)
+                    if crossing_x >= x:
+                        inside = not inside
+            return inside
     inside = False
     previous = polygon[-1]
     for current in polygon:
@@ -339,7 +524,10 @@ def _primitive_distance(primitive: ProjectedPrimitive, point: Point2) -> float:
     )
 
 
-def _primitive_crosses_rect(primitive: ProjectedPrimitive, rect: Rect) -> bool:
+def _primitive_crosses_rect(
+    primitive: ProjectedPrimitive, rect: Rect, bbox: Optional[Rect] = None
+) -> bool:
+    """``bbox`` may be the primitive's already computed ``primitive.bbox``."""
     if primitive.shape == "point":
         return _point_in_rect(primitive.points[0], (
             rect[0] - primitive.radius,
@@ -347,7 +535,7 @@ def _primitive_crosses_rect(primitive: ProjectedPrimitive, rect: Rect) -> bool:
             rect[2] + primitive.radius,
             rect[3] + primitive.radius,
         ))
-    if not _bbox_intersects(primitive.bbox, rect):
+    if not _bbox_intersects(primitive.bbox if bbox is None else bbox, rect):
         return False
     if primitive.shape == "segment":
         return _segment_intersects_rect(primitive.points[0], primitive.points[1], rect)
@@ -380,6 +568,10 @@ def _primitive_crosses_polygon(
         return False
     if primitive.shape == "point":
         return _point_in_polygon(primitive.points[0], polygon)
+    if type(polygon) is _LassoPolygon:
+        fast = polygon.crosses(primitive)
+        if fast is not None:
+            return fast
 
     def segment_crosses(start: Point2, end: Point2) -> bool:
         return (
@@ -429,6 +621,9 @@ def _plain_key(value: object) -> bool:
 
 def _sample_key(sample: Point2) -> Tuple[object, ...]:
     """Cache key that also distinguishes the numeric types of a sample."""
+    if len(sample) == 2:
+        x, y = sample
+        return (type(x), x, type(y), y)
     return tuple((type(value), value) for value in sample)
 
 
@@ -462,9 +657,15 @@ class ProjectedSelectionIndex:
         self._bbox_array = np.asarray(self._bboxes, dtype=np.float64).reshape((-1, 4))
         self._front_exact: Optional[bool] = None
         self._front_rank: Optional[np.ndarray] = None
+        self._front_order: Optional[np.ndarray] = None
+        # ``None``: not built yet; ``()``: the tile table is not retainable
+        # (see ``_tile_csr``); otherwise the tile arrays.
+        self._front_csr: Optional[Tuple[np.ndarray, ...]] = None
         self._front_triangles: Optional[Tuple[np.ndarray, ...]] = None
         self._front_opaque: Dict[object, np.ndarray] = {}
-        self._front_fine: Dict[object, np.ndarray] = {}
+        # The retained candidate arrays (the tile table, by name) and their
+        # cost in candidate-id units, bounded by ``_FRONT_CACHE_IDS``.
+        self._front_fine: Dict[str, np.ndarray] = {}
         self._front_retained = 0
 
     def _build(self) -> None:
@@ -516,16 +717,22 @@ class ProjectedSelectionIndex:
                 found.update(self._tiles.get((cell_x, cell_y), ()))
         return sorted(found)
 
-    _FINE_CELL = 4
     # Screening only ever drops a primitive that the exact scalar test would
     # also reject.  The half-plane screen is applied to pixels and triangles
     # within this coordinate range, where the rounding of both the screen
     # and the scalar test is orders of magnitude below the margins used.
     _SCREEN_LIMIT = 1.0e6
-    # Retained per-cell candidate ids (8 bytes each) before caches restart.
+    # Candidate ids (8 bytes each) the retained tile arrays may hold; a tile
+    # table that would cost more is not built and samples take the scalar query.
     _FRONT_CACHE_IDS = 4_000_000
-    # Overhead of one cache entry, in candidate-id units.
+    # Overhead of one retained array, in candidate-id units.
     _FRONT_ENTRY_COST = 32
+    # Tile grids with more cells than this keep the scalar query, so that tile
+    # ids and the visit products below stay far inside int64.
+    _FRONT_GRID_CELLS = 1 << 31
+    # Most (sample, primitive) pairs or tile visits expanded at once; larger
+    # batches are halved, and a single sample above it takes the scalar query.
+    _FRONT_BLOCK = 1 << 19
     # Distinct selection filters whose opacity masks are retained.
     _FRONT_FILTER_MASKS = 8
 
@@ -552,9 +759,13 @@ class ProjectedSelectionIndex:
         """Position of every primitive in the deterministic front-to-back order."""
         rank = self._front_rank
         if rank is None:
-            order = sorted(range(len(self.primitives)), key=self._front_keys.__getitem__)
+            order = np.asarray(
+                sorted(range(len(self.primitives)), key=self._front_keys.__getitem__),
+                dtype=np.int64,
+            )
             rank = np.empty(len(order), dtype=np.int64)
-            rank[np.asarray(order, dtype=np.int64)] = np.arange(len(order), dtype=np.int64)
+            rank[order] = np.arange(len(order), dtype=np.int64)
+            self._front_order = order
             self._front_rank = rank
         return rank
 
@@ -629,122 +840,44 @@ class ProjectedSelectionIndex:
             self._front_opaque[selection_filter] = mask
         return mask
 
-    def _cache_ids(self, key: object, ids: np.ndarray) -> np.ndarray:
-        """Retain candidate ids under a bounded total; restart when exceeded."""
-        # Every entry also costs its dictionary slot and key, so empty
-        # candidate lists still count against the bound.
-        cost = len(ids) + self._FRONT_ENTRY_COST
-        if self._front_retained + cost > self._FRONT_CACHE_IDS:
-            self._front_fine.clear()
-            self._front_retained = 0
-        self._front_fine[key] = ids
-        self._front_retained += cost
-        return ids
+    def _tile_csr(self) -> Optional[Tuple[np.ndarray, ...]]:
+        """Tile lists as arrays: ``(tile ids, offsets, members, globals)``.
 
-    def _ordered_ids(self, ids: np.ndarray) -> np.ndarray:
-        """Unique ids in the deterministic front-to-back order."""
-        ids = np.unique(ids)
-        return ids[np.argsort(self._rank()[ids], kind="stable")]
-
-    # Fine-cell pruning widens every box by this relative allowance so that a
-    # primitive the scalar bounding-box test accepts only through rounding
-    # (``x1 + radius`` rounding up onto the sample) still reaches the cell.
-    # The rounding of both scalar sums is below 1e-15 of the magnitudes.
-    _FINE_SLACK = 1.0e-9
-
-    def _part_ids(
-        self,
-        source: Optional[Tuple[int, int]],
-        cell: Tuple[int, int],
-        selection_filter: Optional[SelectionFilter],
-        radius: float,
-    ) -> np.ndarray:
-        """Members of one tile (``None``: the global list) that may answer in one fine cell.
-
-        A member is kept unless the filter makes it transparent or its box,
-        widened by the rounding allowance, cannot reach the cell for a query
-        of this radius.  Ids keep the tile's (ascending) order.
+        A tile id is ``tile_y * columns + tile_x``; ids are sorted so tiles
+        are found by binary search, and empty tiles are simply absent.  The
+        arrays are retained in ``_front_fine`` and counted in
+        ``_front_retained``.  Their cost is computed from the tile lists
+        before anything is allocated: a table above ``_FRONT_CACHE_IDS``
+        candidate ids, or on a grid of more than ``_FRONT_GRID_CELLS`` tiles,
+        is never built and this returns ``None``.
         """
-        key = ("part", source, cell, selection_filter, radius)
-        ids = self._front_fine.get(key)
-        if ids is not None:
-            return ids
-        members = self._global if source is None else self._tiles.get(source, ())
-        candidates = np.asarray(members, dtype=np.int64)
-        if len(candidates):
-            boxes = self._bbox_array[candidates]
-            slack = self._FINE_SLACK * (np.abs(boxes) + (abs(radius) + 1.0))
-            low = boxes[:, :2] - slack[:, :2]
-            high = boxes[:, 2:] + slack[:, 2:]
-            fine = self._FINE_CELL
-            max_x = max(0, (self.width - 1) // fine)
-            max_y = max(0, (self.height - 1) // fine)
-            fine_x, fine_y = cell
-            keep = (
-                self._opaque(selection_filter)[candidates]
-                & (np.clip(np.floor(low[:, 0] / fine), 0, max_x) <= fine_x)
-                & (fine_x <= np.clip(np.floor(high[:, 0] / fine), 0, max_x))
-                & (np.clip(np.floor(low[:, 1] / fine), 0, max_y) <= fine_y)
-                & (fine_y <= np.clip(np.floor(high[:, 1] / fine), 0, max_y))
-            )
-            candidates = candidates[keep]
-        return self._cache_ids(key, candidates)
-
-    def _cells_ids(
-        self,
-        cells: Tuple[Tuple[int, int], ...],
-        tiles: Tuple[int, int, int, int],
-        selection_filter: Optional[SelectionFilter],
-        radius: float,
-    ) -> np.ndarray:
-        """Front-to-back candidates of a query visiting ``cells`` and tile range ``tiles``.
-
-        The scalar query's candidates are exactly the global list plus the
-        members of the tiles in its tile range.  This list is that set, less
-        primitives that cannot reach any of the fine cells (``_part_ids``),
-        so it holds every candidate the scalar bounding-box test can accept
-        and none the scalar query would not visit.
-        """
-        key = ("cells", cells, tiles, selection_filter, radius)
-        ids = self._front_fine.get(key)
-        if ids is None:
-            low_x, high_x, low_y, high_y = tiles
-            sources = [None] + [
-                (tile_x, tile_y)
-                for tile_y in range(low_y, high_y + 1)
-                for tile_x in range(low_x, high_x + 1)
-                if (tile_x, tile_y) in self._tiles
-            ]
-            parts = [
-                self._part_ids(source, cell, selection_filter, radius)
-                for cell in cells
-                for source in sources
-            ]
-            ids = self._cache_ids(key, self._ordered_ids(np.concatenate(parts)))
-        return ids
-
-    def _fine_cells(
-        self, point: Point2, radius: float
-    ) -> Optional[Tuple[Tuple[Tuple[int, int], ...], Tuple[int, int, int, int]]]:
-        """Fine cells and tile range a front query at ``point`` visits (``None``: off screen)."""
-        rect = (point[0] - radius, point[1] - radius, point[0] + radius, point[1] + radius)
-        tiles = self._tile_range(rect)
-        if tiles is None:
-            return None
-        x0, y0, x1, y1 = _rect_normalized(rect)
-        fine = self._FINE_CELL
-        max_x = max(0, (self.width - 1) // fine)
-        max_y = max(0, (self.height - 1) // fine)
-        low_x = max(0, min(max_x, math.floor(x0 / fine)))
-        high_x = max(0, min(max_x, math.floor(x1 / fine)))
-        low_y = max(0, min(max_y, math.floor(y0 / fine)))
-        high_y = max(0, min(max_y, math.floor(y1 / fine)))
-        cells = tuple(
-            (cell_x, cell_y)
-            for cell_y in range(low_y, high_y + 1)
-            for cell_x in range(low_x, high_x + 1)
-        )
-        return cells, tiles
+        csr = self._front_csr
+        if csr is None:
+            tiles = self._tiles
+            columns = max(0, (self.width - 1) // self.tile_size) + 1
+            cells = columns * (max(0, (self.height - 1) // self.tile_size) + 1)
+            cost = (sum(map(len, tiles.values())) + 2 * len(tiles) + 1 + len(self._global)
+                    + 4 * self._FRONT_ENTRY_COST)
+            if cells > self._FRONT_GRID_CELLS or cost > self._FRONT_CACHE_IDS:
+                csr = ()
+            else:
+                keys = list(tiles)
+                ids = np.fromiter((y * columns + x for x, y in keys), np.int64, len(keys))
+                order = np.argsort(ids, kind="stable")
+                sizes = np.fromiter((len(tiles[key]) for key in keys), np.int64, len(keys))[order]
+                offsets = np.zeros(len(keys) + 1, dtype=np.int64)
+                np.cumsum(sizes, out=offsets[1:])
+                members = np.fromiter(
+                    chain.from_iterable(tiles[keys[i]] for i in order.tolist()),
+                    np.int64, int(offsets[-1]),
+                )
+                csr = (ids[order], offsets, members, np.asarray(self._global, dtype=np.int64))
+                self._front_fine = dict(zip(("ids", "offsets", "members", "globals"), csr))
+                self._front_retained = sum(
+                    len(array) + self._FRONT_ENTRY_COST for array in csr
+                )
+            self._front_csr = csr
+        return csr or None
 
     def _front_reference(
         self,
@@ -776,113 +909,180 @@ class ProjectedSelectionIndex:
     ) -> List[Optional[int]]:
         """Front primitive at each point, as :meth:`_front_reference` defines it.
 
-        Points that visit the same fine cells share one front-to-back
-        candidate list, walked in growing chunks.  In each chunk a vectorised
-        bounding-box test (the scalar test's exact complement) and a
-        conservative triangle half-plane test screen out primitives; the
-        survivors are visited in order by the exact scalar test.  A point is
-        answered by the first survivor that passes, and every candidate before
-        it was either screened out or failed the exact test, so the answer is
-        the one the scalar query gives.
+        All on-screen samples are answered together.  Each sample's candidates
+        are, as in the scalar query, the global list plus the members of the
+        tiles its box touches; they are expanded ragged for a whole block of
+        samples (:meth:`_front_block`).  A vectorised bounding-box test (the
+        scalar test's exact complement) and a conservative triangle
+        half-plane test screen candidates out, the survivors are ordered
+        front to back, and the exact scalar test visits them in that order.
+        A sample is answered by the first survivor that passes; every
+        candidate before it was screened out or failed the exact test, so the
+        answer is the scalar query's.  Samples the batch cannot treat
+        identically (other numeric types, non-finite boxes, or more work than
+        one block) take the scalar query itself, as does every sample when the
+        tile table is not retainable (:meth:`_tile_csr`).
         """
         results: List[Optional[int]] = [None] * len(points)
-        if self._front_exact_only() or type(radius) is not float:
+        if self._front_exact_only() or type(radius) is not float or self._tile_csr() is None:
             return [self._front_reference(point, radius, selection_filter) for point in points]
-        groups: Dict[Tuple[Tuple[Tuple[int, int], ...], Tuple[int, int, int, int]], List[int]] = {}
+        rows: List[int] = []
         for position, point in enumerate(points):
-            if not (_float_exact(point[0]) and _float_exact(point[1])):
+            if _float_exact(point[0]) and _float_exact(point[1]):
+                rows.append(position)
+            else:
                 results[position] = self._front_reference(point, radius, selection_filter)
-                continue
-            visit = self._fine_cells(point, radius)
-            if visit is not None:
-                groups.setdefault(visit, []).append(position)
-        for (cells, tiles), members in groups.items():
-            ids = self._cells_ids(cells, tiles, selection_filter, radius)
-            total = len(ids)
-            unresolved = members
-            start, size = 0, 32
-            while unresolved and start < total:
-                stop = min(total, start + size)
-                unresolved = self._front_chunk(
-                    points, unresolved, results, radius, selection_filter, ids[start:stop]
-                )
-                start, size = stop, size * 4
+        if not rows:
+            return results
+        xy = np.array([(points[position][0], points[position][1]) for position in rows],
+                      dtype=np.float64)
+        with np.errstate(all="ignore"):
+            first, second = xy - radius, xy + radius
+            low, high = np.minimum(first, second), np.maximum(first, second)
+        finite = np.isfinite(low).all(axis=1) & np.isfinite(high).all(axis=1)
+        for local in np.flatnonzero(~finite).tolist():
+            results[rows[local]] = self._front_reference(points[rows[local]], radius, selection_filter)
+        # Same off-screen rule and tile clamping as ``_tile_range``.
+        off = (high[:, 0] < 0) | (high[:, 1] < 0) | (low[:, 0] > self.width) | (low[:, 1] > self.height)
+        live = np.flatnonzero(finite & ~off)
+        if len(live):
+            tile = self.tile_size
+            last = np.maximum(0, np.array([(self.width - 1) // tile, (self.height - 1) // tile]))
+            self._front_block(
+                points,
+                np.asarray(rows, dtype=np.int64)[live],
+                xy[live],
+                np.clip(np.floor(low[live] / tile), 0, last).astype(np.int64),
+                np.clip(np.floor(high[live] / tile), 0, last).astype(np.int64),
+                radius,
+                selection_filter,
+                results,
+            )
         return results
 
-    def _front_chunk(
+    def _front_block(
         self,
         points: Sequence[Point2],
-        positions: List[int],
-        results: List[Optional[int]],
+        rows: np.ndarray,
+        xy: np.ndarray,
+        low_tile: np.ndarray,
+        high_tile: np.ndarray,
         radius: float,
         selection_filter: Optional[SelectionFilter],
-        indices: np.ndarray,
-    ) -> List[int]:
-        """Resolve ``positions`` against one front-to-back chunk; return the rest."""
-        boxes = self._bbox_array[indices]
-        screenable, origin, edge, length, scale = self._front_geometry()
-        triangle = screenable[indices] if radius >= 0.0 else np.zeros(len(indices), dtype=bool)
-        has_triangles = bool(triangle.any())
-        unresolved: List[int] = []
-        # Keep each screening matrix bounded (rows x members).
-        step = max(1, 262_144 // max(1, len(indices)))
-        for start in range(0, len(positions), step):
-            rows = positions[start:start + step]
-            coordinates = np.asarray(
-                [points[position] for position in rows], dtype=np.float64
-            ).reshape((-1, 2))
-            x = coordinates[:, 0:1]
-            y = coordinates[:, 1:2]
-            # Scalar rejection was ``x < x0-r or x > x1+r or y < y0-r or
-            # y > y1+r``; keep exactly its complement (NaN-safe).
-            rejected = (
-                (x < boxes[:, 0] - radius)
-                | (x > boxes[:, 2] + radius)
-                | (y < boxes[:, 1] - radius)
-                | (y > boxes[:, 3] + radius)
+        results: List[Optional[int]],
+    ) -> None:
+        """Answer on-screen samples ``rows`` (positions in ``points``) in one ragged batch.
+
+        ``xy`` holds their coordinates and ``low_tile``/``high_tile`` their
+        clamped tile ranges.  A block that would expand to more than
+        ``_FRONT_BLOCK`` tile visits or candidate pairs is halved; a single
+        sample that is still too large takes the scalar query.
+        """
+        count = len(rows)
+        ids, offsets, members, globals_ = self._tile_csr()
+        span = high_tile - low_tile + 1
+        visits = span[:, 0] * span[:, 1]
+        total = int(visits.sum())
+        sizes = None
+        if total <= self._FRONT_BLOCK:
+            owner = np.repeat(np.arange(count, dtype=np.int64), visits)
+            step = np.arange(total, dtype=np.int64) - np.repeat(np.cumsum(visits) - visits, visits)
+            columns = max(0, (self.width - 1) // self.tile_size) + 1
+            tile = (
+                (low_tile[owner, 1] + step // span[owner, 0]) * columns
+                + low_tile[owner, 0] + step % span[owner, 0]
             )
-            row_index, column = np.nonzero(~rejected)
-            if has_triangles and len(column):
+            if len(ids):
+                at = np.minimum(np.searchsorted(ids, tile), len(ids) - 1)
+                sizes = np.where(ids[at] == tile, offsets[at + 1] - offsets[at], 0)
+            else:
+                at = np.zeros(total, dtype=np.int64)
+                sizes = np.zeros(total, dtype=np.int64)
+        if sizes is None or int(sizes.sum()) + count * len(globals_) > self._FRONT_BLOCK:
+            if count == 1:
+                position = int(rows[0])
+                results[position] = self._front_reference(points[position], radius, selection_filter)
+                return
+            half = count // 2
+            for part in (slice(0, half), slice(half, count)):
+                self._front_block(points, rows[part], xy[part], low_tile[part], high_tile[part],
+                                  radius, selection_filter, results)
+            return
+        # Candidate pairs (sample, primitive): tile members, then globals.
+        used = int(sizes.sum())
+        first = np.cumsum(sizes) - sizes
+        sample = np.concatenate((
+            np.repeat(owner, sizes),
+            np.repeat(np.arange(count, dtype=np.int64), len(globals_)),
+        ))
+        prim = np.concatenate((
+            members[np.repeat(offsets[at] - first, sizes) + np.arange(used, dtype=np.int64)],
+            np.tile(globals_, count),
+        ))
+        del owner, step, tile, at, sizes, first
+        x = xy[sample, 0]
+        y = xy[sample, 1]
+        boxes = self._bbox_array
+        with np.errstate(all="ignore"):
+            # Scalar rejection was ``x < x0-r or x > x1+r or y < y0-r or
+            # y > y1+r``; keep exactly its complement (NaN-safe), and only
+            # primitives the filter does not make transparent.  One box
+            # column at a time keeps the temporaries one array per pair.
+            keep = self._opaque(selection_filter)[prim]
+            keep &= ~(x < boxes[prim, 0] - radius)
+            keep &= ~(x > boxes[prim, 2] + radius)
+            keep &= ~(y < boxes[prim, 1] - radius)
+            keep &= ~(y > boxes[prim, 3] + radius)
+        del x, y
+        # One sorted, de-duplicated key per pair: sample, then front-to-back rank.
+        rank = self._rank()
+        stride = max(1, len(rank))
+        key = np.unique(sample[keep] * stride + rank[prim[keep]])
+        del sample, prim, keep
+        sample = key // stride
+        prim = self._front_order[key % stride]
+        del key
+        screenable, origin, edge, length, scale = self._front_geometry()
+        if radius >= 0.0 and len(prim):
+            triangle = screenable[prim]
+            if triangle.any():
                 # A pixel farther than ``radius`` outside an edge line of a
                 # triangle is farther than ``radius`` from the triangle.  The
                 # margins (relative to the radius and to the coordinate
                 # scale) are orders of magnitude above the rounding of this
                 # estimate and of the exact scalar test inside the screening
                 # range, so only primitives the exact test rejects are dropped.
-                ids = indices[column]
-                px = coordinates[row_index, 0]
-                py = coordinates[row_index, 1]
+                # Only screenable triangle pairs are evaluated, edge by edge.
+                px = xy[sample, 0]
+                py = xy[sample, 1]
                 pixel_scale = np.maximum(np.abs(px), np.abs(py))
-                active = triangle[column] & (pixel_scale <= self._SCREEN_LIMIT)
-                pair_edge = edge[ids]
-                pair_origin = origin[ids]
-                with np.errstate(all="ignore"):
-                    cross = (
-                        pair_edge[:, :, 0] * (py[:, None] - pair_origin[:, :, 1])
-                        - pair_edge[:, :, 1] * (px[:, None] - pair_origin[:, :, 0])
-                    )
-                    margin = radius * (1.0 + 1.0e-6) + 1.0e-6 + 1.0e-9 * (scale[ids] + pixel_scale)
-                    outside = np.any(cross < -margin[:, None] * length[ids], axis=1)
-                keep = ~(active & outside)
-                row_index = row_index[keep]
-                column = column[keep]
-            counts = np.bincount(row_index, minlength=len(rows)).tolist()
-            # Row-major order keeps the chunk's front-to-back order per row.
-            flat = indices[column].tolist()
-            offset = 0
-            for position, count in zip(rows, counts):
-                front = None
-                if count:
-                    front = self._front_scan(
-                        points[position], flat[offset:offset + count],
-                        radius, selection_filter,
-                    )
-                    offset += count
-                if front is None:
-                    unresolved.append(position)
-                else:
-                    results[position] = front
-        return unresolved
+                active = np.flatnonzero(triangle & (pixel_scale <= self._SCREEN_LIMIT))
+                if len(active):
+                    tri = prim[active]
+                    ax, ay = px[active], py[active]
+                    with np.errstate(all="ignore"):
+                        margin = radius * (1.0 + 1.0e-6) + 1.0e-6 + 1.0e-9 * (scale[tri] + pixel_scale[active])
+                        outside = np.zeros(len(active), dtype=bool)
+                        for corner in range(3):
+                            cross = (
+                                edge[tri, corner, 0] * (ay - origin[tri, corner, 1])
+                                - edge[tri, corner, 1] * (ax - origin[tri, corner, 0])
+                            )
+                            outside |= cross < -margin * length[tri, corner]
+                    survive = np.ones(len(prim), dtype=bool)
+                    survive[active[outside]] = False
+                    sample = sample[survive]
+                    prim = prim[survive]
+        counts = np.bincount(sample, minlength=count).tolist()
+        flat = prim.tolist()
+        positions = rows.tolist()
+        offset = 0
+        for position, number in zip(positions, counts):
+            if number:
+                results[position] = self._front_scan(
+                    points[position], flat[offset:offset + number], radius, selection_filter
+                )
+                offset += number
 
     def _front_scan(
         self,
@@ -938,10 +1138,14 @@ class ProjectedSelectionIndex:
     ) -> set:
         """Owners with at least one sample whose front primitive is theirs.
 
-        Samples are resolved in growing rounds over all still-undecided
-        owners, so owners that are plainly visible stop after a few samples
-        while hidden owners get their remaining samples batched.  The result
-        is an existence test per owner and does not depend on the order.
+        ``samples_of`` is consumed lazily: a sample (and the containment test
+        that filters it) is only produced when its round asks for it.  Each
+        owner's first round is a single sample (a polygon's centroid comes
+        first), then rounds grow fourfold, so plainly visible owners stop
+        after one evaluation while hidden owners get their remaining samples
+        batched.  An owner is dropped only when its samples are exhausted.
+        The result is an existence test per owner and does not depend on the
+        order.
         """
 
         def pairs(indices: Sequence[int]) -> Iterator[Tuple[int, Point2]]:
@@ -952,24 +1156,23 @@ class ProjectedSelectionIndex:
         pending = {key: pairs(indices) for key, indices in owners.items()}
         visible = set()
         fronts: Dict[object, Optional[int]] = {}
-        chunk = 4
+        chunk = 1
         while pending:
             batch = {}
             for key, iterator in pending.items():
-                items = list(islice(iterator, chunk))
+                items = [(index, sample, _sample_key(sample))
+                         for index, sample in islice(iterator, chunk)]
                 if items:
                     batch[key] = items
             pending = {key: pending[key] for key in batch}
             needed = {}
             for items in batch.values():
-                for _index, sample in items:
-                    sample_key = _sample_key(sample)
+                for _index, sample, sample_key in items:
                     if sample_key not in fronts and sample_key not in needed:
                         needed[sample_key] = sample
             fronts.update(zip(needed, self._fronts(list(needed.values()), selection_filter)))
             for key, items in batch.items():
-                for index, sample in items:
-                    sample_key = _sample_key(sample)
+                for index, sample, sample_key in items:
                     if sample_key in fronts:
                         front = fronts[sample_key]
                     else:  # NaN keys never compare equal
@@ -1062,25 +1265,44 @@ class ProjectedSelectionIndex:
         )
 
     @staticmethod
-    def _samples(primitive: ProjectedPrimitive) -> Tuple[Point2, ...]:
+    def _sample_iter(primitive: ProjectedPrimitive) -> Iterator[Point2]:
+        """Lazily yield exactly the points of :meth:`_samples`, in its order.
+
+        A polygon's centroid comes first, so a consumer that stops early never
+        builds the vertex or midpoint samples.
+        """
         points = primitive.points
         if primitive.shape == "point":
-            return points
-        if primitive.shape == "segment":
+            yield from points
+        elif primitive.shape == "segment":
             start, end = points
-            return (start, ((start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5), end)
-        centroid = (
-            sum(point[0] for point in points) / len(points),
-            sum(point[1] for point in points) / len(points),
-        )
-        middles = tuple(
-            (
-                (points[index - 1][0] + points[index][0]) * 0.5,
-                (points[index - 1][1] + points[index][1]) * 0.5,
+            yield start
+            yield ((start[0] + end[0]) * 0.5, (start[1] + end[1]) * 0.5)
+            yield end
+        else:
+            yield (
+                sum(point[0] for point in points) / len(points),
+                sum(point[1] for point in points) / len(points),
             )
-            for index in range(len(points))
-        )
-        return (centroid,) + points + middles
+            yield from points
+            for index in range(len(points)):
+                yield (
+                    (points[index - 1][0] + points[index][0]) * 0.5,
+                    (points[index - 1][1] + points[index][1]) * 0.5,
+                )
+
+    @staticmethod
+    def _samples(primitive: ProjectedPrimitive) -> Tuple[Point2, ...]:
+        if primitive.shape == "point":
+            return primitive.points
+        return tuple(ProjectedSelectionIndex._sample_iter(primitive))
+
+    @staticmethod
+    def _rectangle_sample_iter(primitive: ProjectedPrimitive, rect: Rect) -> Iterable[Point2]:
+        """:meth:`_rectangle_samples`, lazy for every shape but a clipped line."""
+        if primitive.shape != "segment":
+            return ProjectedSelectionIndex._sample_iter(primitive)
+        return ProjectedSelectionIndex._rectangle_samples(primitive, rect)
 
     @staticmethod
     def _rectangle_samples(primitive: ProjectedPrimitive, rect: Rect) -> Tuple[Point2, ...]:
@@ -1125,7 +1347,7 @@ class ProjectedSelectionIndex:
             for index in touched:
                 primitive = self.primitives[index]
                 if primitive.binding is None or not _primitive_crosses_rect(
-                    primitive, area
+                    primitive, area, self._bboxes[index]
                 ):
                     continue
                 for owner in primitive.binding.owners:
@@ -1154,41 +1376,52 @@ class ProjectedSelectionIndex:
             )
             return tuple(sorted(hits, key=self._hit_order))
 
-        owner_candidates: Dict[str, List[int]] = {}
-        for index in touched:
-            primitive = self.primitives[index]
-            if primitive.binding is None:
-                continue
-            qualifies = (
-                _primitive_crosses_rect(primitive, area)
-                if crossing
-                else _primitive_inside_rect(primitive, area)
-            )
-            if not qualifies:
-                continue
-            for owner in primitive.binding.owners:
-                if selection_filter.accepts(owner):
-                    owner_candidates.setdefault(owner.key, []).append(index)
-
-        qualified_owners: Dict[str, List[int]] = {}
-        for owner_key, qualified in owner_candidates.items():
-            if not crossing:
+        qualified_owners: Dict[str, Sequence[int]] = {}
+        if crossing:
+            for index in touched:
+                primitive = self.primitives[index]
+                if primitive.binding is None or not _primitive_crosses_rect(
+                    primitive, area, self._bboxes[index]
+                ):
+                    continue
+                for owner in primitive.binding.owners:
+                    if selection_filter.accepts(owner):
+                        qualified_owners.setdefault(owner.key, []).append(index)
+        else:
+            # Window: an owner qualifies only if all its primitives are inside.
+            # Count the touched primitives already proven inside; only when the
+            # owner has others (untouched, offscreen, or failing) are its
+            # primitives tested again.  The owner's own immutable list is used.
+            inside_counts: Dict[str, int] = {}
+            for index in touched:
+                primitive = self.primitives[index]
+                if primitive.binding is None or not _primitive_inside_rect(primitive, area):
+                    continue
+                for owner in primitive.binding.owners:
+                    if selection_filter.accepts(owner):
+                        inside_counts[owner.key] = inside_counts.get(owner.key, 0) + 1
+            for owner_key, inside in inside_counts.items():
                 all_indices = self._owners.get(owner_key, ())
-                if not all_indices or not all(
+                if not all_indices:
+                    continue
+                if inside != len(all_indices) and not all(
                     _primitive_inside_rect(self.primitives[index], area)
                     for index in all_indices
                 ):
                     continue
-                qualified = list(all_indices)
-            qualified_owners[owner_key] = qualified
+                qualified_owners[owner_key] = all_indices
         visible_owners = None
         if depth == SelectionDepth.VISIBLE:
+            if type(self)._rectangle_samples is ProjectedSelectionIndex._rectangle_samples:
+                sampler = self._rectangle_sample_iter
+            else:
+                sampler = self._rectangle_samples
             visible_owners = self._visible_owners(
                 qualified_owners,
-                lambda primitive: [
-                    sample for sample in self._rectangle_samples(primitive, area)
+                lambda primitive: (
+                    sample for sample in sampler(primitive, area)
                     if _point_in_rect(sample, area)
-                ],
+                ),
                 selection_filter,
             )
 
@@ -1230,6 +1463,7 @@ class ProjectedSelectionIndex:
             max(point[0] for point in polygon),
             max(point[1] for point in polygon),
         )
+        polygon = _prepare_lasso(polygon)
         owner_candidates: Dict[str, List[int]] = {}
         for index in self._indices_for_rect(area):
             primitive = self.primitives[index]
@@ -1243,12 +1477,16 @@ class ProjectedSelectionIndex:
 
         visible_owners = None
         if depth == SelectionDepth.VISIBLE:
+            if type(self)._samples is ProjectedSelectionIndex._samples:
+                sampler = self._sample_iter
+            else:
+                sampler = self._samples
             visible_owners = self._visible_owners(
                 owner_candidates,
-                lambda primitive: [
-                    sample for sample in self._samples(primitive)
+                lambda primitive: (
+                    sample for sample in sampler(primitive)
                     if _point_in_polygon(sample, polygon)
-                ],
+                ),
                 selection_filter,
             )
         hits: List[SelectionHit] = []

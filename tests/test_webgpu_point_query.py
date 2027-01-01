@@ -25,6 +25,24 @@ class PointQueryTests(unittest.TestCase):
         actual=self.viewer.query_point(x,y,selection_filter=filter,radius=3)
         self.assertEqual([(h.key,h.primitive,h.item,h.visible) for h in actual],[(h.key,h.primitive,h.item,h.visible) for h in expected])
         np.testing.assert_allclose([[h.depth,h.screen_distance] for h in actual],[[h.depth,h.screen_distance] for h in expected],rtol=1e-12,atol=1e-10)
+    def test_drag_index_tracks_drawn_width_opacity_and_pixel_ratio(self):
+        viewer = self.viewer
+        mesh = MeshArrays([[-1, 0, 0], [1, 0, 0]], np.empty((0, 3), dtype=np.uint32), lines=[[0, 1]])
+        handle = viewer.add_mesh_arrays(mesh, tags="edge", line_width=8)
+        appearance = viewer._entries[id(handle)]["appearance"]
+        with patch.dict(os.environ, {"ANY3DVIEW_PIXEL_RATIO": "1"}):
+            initial = viewer._projected_selection_index()
+            self.assertEqual(initial.primitives[0].radius, 4)
+            # Changing colour or positive opacity leaves the same pick geometry.
+            appearance.update(color="#123456", opacity=.5)
+            self.assertIs(viewer._projected_selection_index(), initial)
+            appearance["line_width"] = 10
+            self.assertEqual(viewer._projected_selection_index().primitives[0].radius, 5)
+            os.environ["ANY3DVIEW_PIXEL_RATIO"] = "2"
+            self.assertEqual(viewer._projected_selection_index().primitives[0].radius, 10)
+            appearance["opacity"] = 0
+            self.assertFalse(viewer._projected_selection_index().primitives)
+
     def test_canonical_ids_chunks_clip_visibility_active_deformation_and_filters(self):
         mesh=MeshArrays([[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]],[[0,1,2],[0,2,3]],lines=[[0,2]],point_indices=[0,1],
             triangle_to_element=[1,0],element_ids=[71,90],active_elements=[True,False],displacements=[[.1,0,.2]]*4)

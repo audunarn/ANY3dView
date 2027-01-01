@@ -16,8 +16,17 @@ def _screen(camera,width,height,fov):
         return np.column_stack((width*.5+camera[:,0]*scale/camera[:,2],height*.5-camera[:,1]*scale/camera[:,2]))
 
 
+def _corner_bounds(values):
+    """Min/max across the one, two or three corners of each primitive."""
+    low = high = values[:, 0]
+    for i in range(1, values.shape[1]):
+        low = np.minimum(low, values[:, i])
+        high = np.maximum(high, values[:, i])
+    return low, high
+
+
 def _bbox(points):
-    return np.column_stack((points[:,:,0].min(axis=1),points[:,:,1].min(axis=1),points[:,:,0].max(axis=1),points[:,:,1].max(axis=1)))
+    return np.column_stack(_corner_bounds(points))
 
 
 class _Rows:
@@ -116,13 +125,18 @@ class PointQuery:
 
     def _build(self):
         owner=self.owner;width,height=owner.framebuffer_size();camera=owner.camera
-        key=(owner._selection_key((width,height)),camera.world_up.to_tuple())
+        entries = owner._display_entries()
+        # These flags also determine whether lines and points need screen boxes.
+        flags = tuple((item['appearance'].get('pickable', True),
+                       item['appearance'].get('mesh_lines', False))
+                      for item in entries.values())
+        key=(owner._selection_key((width,height)),camera.world_up.to_tuple(),flags)
         if key==self.key:return
         right,up,forward=camera.basis();basis=np.array([v.to_tuple() for v in (right,up,forward)])
         origin=np.array(camera.position.to_tuple());near,far=camera.near,camera.far;plane=owner._effective_section
         clipping=plane is not None and plane.enabled
         records=[];offset=0;live=set()
-        for entry in owner._display_entries().values():
+        for entry in entries.values():
             handle=entry['handle']
             if handle.removed or not handle.visible:continue
             for chunk_id,mesh in [(None,handle.mesh),*handle.chunks]:
@@ -133,26 +147,35 @@ class PointQuery:
                 for kind,indices in (('triangle',mesh.triangles),('line',mesh.lines),('point',None if mesh.point_indices is None else mesh.point_indices[:,None])):
                     if indices is None or not len(indices):continue
                     if kind=='line' and not owner.show_mesh_lines and entry['appearance'].get('mesh_lines'):continue
-                    count=len(indices);admitted=np.ones(count,dtype=bool)
-                    depths=camera_points[indices,2]
-                    if kind=='point':
-                        admitted &= (depths[:,0]>=near)&(depths[:,0]<far)
+                    count = len(indices)
+                    style = entry['appearance']
+                    # point_hits considers all polygons for occlusion. An
+                    # unbound line or point cannot be a hit or occlude one.
+                    # Keep its place in the scene's dense primitive IDs.
+                    candidate = kind == 'triangle' or (
+                        style.get('pickable', True)
+                        and not (kind == 'line' and style.get('mesh_lines', False))
+                    )
+                    zmin, zmax = _corner_bounds(camera_points[indices, 2])
+                    if kind == 'point':
+                        admitted = (zmin >= near) & (zmax < far)
                     else:
-                        admitted &= (depths.max(axis=1)>=near)&(depths.min(axis=1)<=far)
-                    if kind=='triangle':
+                        admitted = (zmax >= near) & (zmin <= far)
+                    if kind=='triangle' and mesh.active_elements is not None:
                         mapping=np.arange(count,dtype=np.uint32) if mesh.triangle_to_element is None else mesh.triangle_to_element
-                        if mesh.active_elements is not None:admitted &= mesh.active_elements[mapping]
+                        admitted &= mesh.active_elements[mapping]
                     elif kind=='line' and mesh.line_to_element is not None and mesh.active_elements is not None:
                         admitted &= mesh.active_elements[mesh.line_to_element]
                     point_distances=None if distances is None else distances[indices]
                     if clipping:
                         admitted &= (point_distances.max(axis=1)>=( -1e-9 if kind=='point' else 0.)).all(axis=-1)
-                    boxes=_bbox(screen[indices])
-                    inside=((depths>=near)&(depths<=far)).all(axis=1)
+                    if candidate:
+                        p = screen[indices]
+                        boxes = _bbox(p)
+                    inside = (zmin >= near) & (zmax <= far)
                     if clipping:inside &= (point_distances>=0.).all(axis=(1,2))
                     partial=np.flatnonzero(admitted & ~inside) if kind!='point' else np.empty(0,dtype=int)
                     if kind=='triangle' and entry['appearance'].get('cull_backface',True):
-                        p=screen[indices]
                         area=(p[:,0,0]*p[:,1,1]-p[:,1,0]*p[:,0,1])+(p[:,1,0]*p[:,2,1]-p[:,2,0]*p[:,1,1])+(p[:,2,0]*p[:,0,1]-p[:,0,0]*p[:,2,1])
                         admitted[inside] &= area[inside]<-1e-9
                     for original in partial:
@@ -173,11 +196,19 @@ class PointQuery:
                                     amount=(boundary-polygon[0,2])/(polygon[1,2]-polygon[0,2])
                                     polygon[0 if not admitted_end[0] else 1]=polygon[0]+amount*(polygon[1]-polygon[0])
                             if not len(polygon):admitted[original]=False;continue
+                        if not candidate:
+                            continue
                         projected=_screen(polygon,width,height,camera.fov)
                         if kind=='triangle' and entry['appearance'].get('cull_backface',True):
                             area=sum(projected[i,0]*projected[(i+1)%len(projected),1]-projected[(i+1)%len(projected),0]*projected[i,1] for i in range(len(projected)))
                             if area>=-1e-9:admitted[original]=False;continue
                         boxes[original]=[projected[:,0].min(),projected[:,1].min(),projected[:,0].max(),projected[:,1].max()]
+                    if not candidate:
+                        # As in RetainedViewer, mesh outlines and unpickable
+                        # primitives pass a null binding to semantic visibility.
+                        if owner._semantic_binding_visible(None):
+                            offset += int(np.count_nonzero(admitted))
+                        continue
                     admitted &= self._visible(cached,handle,entry,chunk_id,kind,count)
                     ordinals=np.cumsum(admitted,dtype=np.int64)-1+offset
                     offset+=int(np.count_nonzero(admitted))

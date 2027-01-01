@@ -180,45 +180,117 @@ struct OitOutput { @location(0) accumulation: vec4<f32>, @location(1) reveal: ve
 def validate_gpu_mesh(mesh, scale=0.):
     """Refuse unrepresentable relative coordinates before retained publication."""
     limit=np.finfo(np.float32).max
+    scale=float(scale)
+    def refuse(name):
+        raise ValueError(f"WebGPU relative {name} exceed float32")
+    def unrepresentable(values):
+        # min/max propagate NaN and report +-inf, so one comparison refuses
+        # non-finite and over-range values without temporary abs/mask arrays.
+        if values.size==0: return False
+        return not (values.max()<=limit and values.min()>=-limit)
+    # Position/displacement subtraction stays outside errstate, as before, so a
+    # caller's np.seterr policy applies to it; only the deformed product is quiet.
     origin=mesh.positions[0] if mesh.node_count else np.zeros(3)
-    relative=np.asarray(mesh.positions,dtype=np.float64)-origin
-    displacement=np.zeros_like(relative)
+    relative=np.subtract(mesh.positions,origin,dtype=np.float64)
+    if unrepresentable(relative): refuse("positions")
     if mesh.displacements is not None and mesh.node_count:
-        displacement=np.asarray(mesh.displacements,dtype=np.float64)-mesh.displacements[0]
-    with np.errstate(over='ignore',invalid='ignore'):
-        deformed=relative+float(scale)*displacement
-    domains=[("positions",relative),("displacements",displacement),("deformed positions",deformed)]
-    if mesh.normals is not None: domains.append(("normals",mesh.normals))
-    for name,values in domains:
-        if not np.isfinite(values).all() or np.any(np.abs(values)>limit):
-            raise ValueError(f"WebGPU relative {name} exceed float32")
+        displacement=np.subtract(mesh.displacements,mesh.displacements[0],dtype=np.float64)
+        if unrepresentable(displacement): refuse("displacements")
+        # A zero scale leaves the already checked finite positions unchanged.
+        if scale!=0:
+            with np.errstate(over='ignore',invalid='ignore'):
+                deformed=displacement*scale
+                deformed+=relative
+            if unrepresentable(deformed): refuse("deformed positions")
+    elif relative.size and not math.isfinite(scale):
+        # Without displacements the product is 0*scale: NaN for a non-finite scale.
+        refuse("deformed positions")
+    if mesh.normals is not None and unrepresentable(np.asarray(mesh.normals)):
+        refuse("normals")
 
 
 def scalar_payload(mesh, appearance):
     """Float64 rebasing commutes with interpolation; supplied fields are untouched."""
-    source = mesh.element_scalars if mesh.element_scalars is not None else mesh.node_scalars
-    mode = 2 if mesh.element_scalars is not None else 1 if mesh.node_scalars is not None else 0
-    finite = np.empty(0) if source is None else source[np.isfinite(source)]
-    bounds = appearance.scalar_range
-    if bounds is None:
-        bounds = (float(finite.min()), float(finite.max())) if len(finite) else (0., 1.)
-    low, high = bounds
-    span = max(1e-20, high - low)
-    if not np.isfinite(span):
-        raise ValueError("WebGPU scalar range span is not representable")
+    mode, bounds, span = _scalar_frame(mesh, appearance)
+    low = bounds[0]
+    limit = np.finfo(np.float32).max
     def packed(values, count):
         result = np.zeros((max(1, count), 4), dtype=np.float32)
         result[:, 1] = 1
         if values is not None:
             valid = np.isfinite(values)
             with np.errstate(over='ignore', invalid='ignore'):
-                normalized = (np.asarray(values, dtype=np.float64) - low) / span
-            if not np.isfinite(normalized[valid]).all() or np.any(np.abs(normalized[valid]) > np.finfo(np.float32).max):
+                normalized = np.subtract(values, low, dtype=np.float64)
+                normalized /= span
+            everywhere = bool(valid.all())
+            checked = normalized if everywhere else normalized[valid]
+            if checked.size and not (checked.max() <= limit and checked.min() >= -limit):
                 raise ValueError("WebGPU normalized scalar domain exceeds float32")
-            result[:count, 0] = np.where(valid, normalized, 0).astype(np.float32)
+            if not everywhere:
+                normalized[~valid] = 0
+            result[:count, 0] = normalized
             result[:count, 1] = valid
         return result
     return mode, bounds, packed(mesh.node_scalars, mesh.node_count), packed(mesh.element_scalars, mesh.element_count)
+
+
+def _finite_extent(values):
+    valid = np.isfinite(values)
+    finite = values if bool(valid.all()) else values[valid]
+    if not finite.size: return None
+    return float(finite.min()), float(finite.max())
+
+
+def _scalar_frame(mesh, appearance):
+    """Mode, bounds and normalizing span shared by payload building and admission."""
+    source = mesh.element_scalars if mesh.element_scalars is not None else mesh.node_scalars
+    mode = 2 if mesh.element_scalars is not None else 1 if mesh.node_scalars is not None else 0
+    bounds = appearance.scalar_range
+    if bounds is None:
+        extent = None if source is None else _finite_extent(source)
+        bounds = extent if extent is not None else (0., 1.)
+    low, high = bounds
+    span = max(1e-20, high - low)
+    if not np.isfinite(span):
+        raise ValueError("WebGPU scalar range span is not representable")
+    return mode, bounds, span
+
+
+def validate_scalar_payload(mesh, appearance):
+    """Raise exactly as scalar_payload would, without building float32 payloads.
+
+    (x-low)/span is monotonic in x, so the finite extremes decide whether any
+    normalized value leaves float32 range.
+    """
+    if np.geterr()['under'] != 'ignore':
+        # Strict underflow can raise per element inside the payload arithmetic,
+        # which the extremes shortcut cannot reproduce: validate in full.
+        scalar_payload(mesh, appearance)
+        return
+    _, bounds, span = _scalar_frame(mesh, appearance)
+    limit = np.finfo(np.float32).max
+    for values in (mesh.node_scalars, mesh.element_scalars):
+        if values is None: continue
+        extent = _finite_extent(np.asarray(values))
+        if extent is None: continue
+        with np.errstate(over='ignore', invalid='ignore'):
+            ends = (np.float64(extent[0]) - bounds[0]) / span, (np.float64(extent[1]) - bounds[0]) / span
+        if not all(abs(end) <= limit for end in ends):
+            raise ValueError("WebGPU normalized scalar domain exceeds float32")
+
+
+def _canonical_face_colors(values):
+    """Canonical colour strings for admission without the RGB parse.
+
+    Only a plain list/tuple of exact ``str`` is copied as-is (no attribute
+    probing of user objects); the renderer parses the stored strings once for
+    its GPU colour buffer. Everything else, including every error case, goes
+    through normalize_face_colors unchanged.
+    """
+    if type(values) in (list, tuple) and all(type(item) is str for item in values):
+        return tuple(values)
+    from ..face_colors import normalize_face_colors
+    return normalize_face_colors(values)[0]
 
 
 COMPOSITE = """
@@ -463,8 +535,15 @@ class WebGPURenderer:
         if created or signatures[7] != color_key:
             face_values = np.ones((max(1, mesh.triangle_count), 4), dtype=np.float32)
             if colors:
-                from ..face_colors import normalize_face_colors
-                _, rgb = normalize_face_colors(colors)
+                if type(colors) is tuple and all(type(color) is str for color in colors):
+                    # Appearance state already holds the canonical strings from
+                    # submission/update; only their RGB is needed here. Same
+                    # parse as normalize_face_colors without rebuilding strings.
+                    from ..face_colors import _parse_strings, _rgb_float
+                    rgb = _rgb_float(_parse_strings(colors))
+                else:
+                    from ..face_colors import normalize_face_colors
+                    _, rgb = normalize_face_colors(colors)
                 if len(rgb) != mesh.triangle_count:
                     rgb = rgb[np.arange(mesh.triangle_count) if mapping is None else mapping]
                 face_values[:mesh.triangle_count, :3] = rgb

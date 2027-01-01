@@ -121,25 +121,47 @@ class _BitmapSurface(_InputSurface, QWidget):
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
+        self._frame = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
+
+    def release(self):
+        self._frame = None
 
     def paintEvent(self, event):
         owner = self.owner
         if owner._closed:
             return
         try:
-            pixels = owner._render_pixels()
-            height, width, _ = pixels.shape
-            image = QImage(pixels.data, width, height, width * 4, QImage.Format_RGBA8888)
+            # Qt also repaints on exposure and layout changes. Reuse the last
+            # readback until the viewer requests a redraw. Camera edits can
+            # bypass redraw, and interactive AO changes when motion settles.
+            camera = owner.camera
+            size = owner.framebuffer_size()
+            key = (owner._software_revision, owner._renderer.mask_revision,
+                   size, owner.pixel_ratio, owner.bg, camera.position.to_tuple(),
+                   camera.target.to_tuple(), camera.world_up.to_tuple(),
+                   camera.fov, camera.near, camera.far,
+                   bool(owner._drag or owner._wheel_finish_after_id is not None))
+            frame = self._frame
+            if frame is None or frame[0] != key:
+                pixels = owner._render_pixels()
+                height, width, _ = pixels.shape
+                image = QImage(pixels.data, width, height, width * 4, QImage.Format_RGBA8888)
+                # QImage borrows the backing array. Keep the two together.
+                frame = (key, pixels, image)
             painter = QPainter(self)
-            painter.drawImage(self.rect(), image)
-            painter.scale(1/owner.pixel_ratio,1/owner.pixel_ratio)
-            owner._hud.painter=painter
-            owner._render_hud(owner.framebuffer_size())
-            owner._hud.painter=None
-            painter.end()
+            try:
+                painter.drawImage(self.rect(), frame[2])
+                painter.scale(1/owner.pixel_ratio,1/owner.pixel_ratio)
+                owner._hud.painter = painter
+                owner._render_hud(size)
+            finally:
+                owner._hud.painter = None
+                painter.end()
+            self._frame = frame
         except Exception as error:
+            self._frame = None
             owner._last_render_error = f"{type(error).__name__}: {error}"
             owner.render_error.emit(owner._last_render_error)
 
@@ -328,6 +350,8 @@ class QtWebGPUViewer(QtViewer):
         self._cap_key=None
 
     def _refresh_caps(self):
+        if not self._cut_caps[0] and not self._cap_handles:
+            return
         from .clipping import CutCap
         from .arrays import MeshArrays
         section=self._effective_section
@@ -418,6 +442,40 @@ class QtWebGPUViewer(QtViewer):
     def _validate_mesh_support(self, mesh, **kwargs):
         from .webgpu.renderer import validate_gpu_mesh
         validate_gpu_mesh(mesh)
+
+    def add_recolorable_faces(self, polygons, *, colors, bindings, outline="", width=1,
+                              opacity=1., lit=True, tags=""):
+        """Submit one flat numeric batch and return its retained MeshHandle.
+
+        Like add_faces, colours and bindings are per polygon. A PackedOwnerTable
+        may supply one triangle row per input polygon. Keep the colour
+        buffer even for a uniform initial fill so later MeshHandle updates
+        can supply one colour per fan triangle without replacing pick data.
+        """
+        import numpy as np
+        from .ownership import PackedOwnerTable
+        self.make_current()
+        polygons = list(polygons)
+        colors = tuple(map(str, colors))
+        if isinstance(bindings, PackedOwnerTable):
+            count = len(bindings.triangle_offsets) - 1
+            if len(bindings.line_offsets) != 1 or len(bindings.point_offsets) != 1:
+                raise ValueError("only polygon ownership may be supplied")
+        else:
+            bindings = [self._coerce_binding(value, tags) for value in bindings]
+            count = len(bindings)
+        if not polygons or len(colors) != len(polygons) or count != len(polygons):
+            raise ValueError("expected one colour and binding per polygon")
+        if any(type(p) is not np.ndarray or p.ndim != 2 or p.shape[1] != 3
+               or len(p) < 3 or p.dtype.kind not in "biuf" for p in polygons):
+            raise ValueError("expected numeric (N, 3) polygons with at least three corners")
+        with self.annotation_group() as batch:
+            self._numeric_face_batch(
+                polygons, color=colors[0], outline=outline, width=width, layer=5,
+                cull_backface=False, opacity=opacity, stipple="", tags=tags, lit=lit,
+                two_sided_shell=False, bindings=bindings, face_colors=colors)
+            handle, = batch.handles
+        return handle
 
     def add_mesh_arrays(self, mesh, *, lit=False, **options):
         return super().add_mesh_arrays(mesh, lit=lit, **options)

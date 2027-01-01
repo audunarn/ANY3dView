@@ -63,6 +63,24 @@ class _Projection(RetainedViewer):
         if accepted:self.ordinals.append(self.current[2])
         return accepted
 
+    def _make_selection_index(self, projected, width, height):
+        # Restore scene ordinals and the drawn line widths before building
+        # tiles. The unadjusted candidate index would never be queried.
+        if len(projected) != len(self.ordinals):
+            raise RuntimeError("canonical point projection traversal mismatch")
+        styles = {entry["item"]: entry["appearance"] for entry in self.entries.values()}
+        ratio = self.owner.pixel_ratio
+        primitives = []
+        for primitive, ordinal in zip(projected, self.ordinals):
+            pad = primitive.radius
+            if primitive.shape == "segment":
+                width_px = float(styles[primitive.item].get("line_width", 1)) * ratio
+                pad = max(pad, width_px * .5)
+            if primitive.index != ordinal or primitive.radius != pad:
+                primitive = replace(primitive, index=ordinal, radius=pad)
+            primitives.append(primitive)
+        return ProjectedSelectionIndex(primitives, width, height)
+
 
 class PointQuery:
     def __init__(self,owner):
@@ -210,13 +228,5 @@ class PointQuery:
             proxy=_Handle(group['handle'],main,group['chunks'])
             projection.entries[token]=dict(group['entry'],handle=proxy)
         index=projection._projected_selection_index()
-        if len(index.primitives)!=len(projection.ordinals):
-            raise RuntimeError('canonical point projection traversal mismatch')
-        styles={entry['item']:entry['appearance'] for entry in owner._display_entries().values()}
-        primitives=[]
-        for primitive,ordinal in zip(index.primitives,projection.ordinals):
-            style=styles[primitive.item]
-            pad=max(primitive.radius,float(style.get('line_width',1))*ratio*.5) if primitive.shape=='segment' else primitive.radius
-            primitives.append(replace(primitive,index=ordinal,radius=pad))
-        self.projected_primitives=len(primitives)
-        return ProjectedSelectionIndex(primitives,index.width,index.height).point_hits(x,y,selection_filter,radius=radius)
+        self.projected_primitives=len(index.primitives)
+        return index.point_hits(x,y,selection_filter,radius=radius)

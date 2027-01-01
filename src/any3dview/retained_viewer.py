@@ -959,7 +959,7 @@ class RetainedViewer:
             if math.hypot(point[0] - previous[0], point[1] - previous[1]) >= 3.0:
                 self._selection_points.append(point)
         if self._selection_dragging:
-            self.redraw()
+            self._redraw_selection_drag()
 
 
     def _release_select(self, event: object) -> None:
@@ -1246,6 +1246,9 @@ class RetainedViewer:
         self.redraw()
 
 
+    # Uncached selected application keys above this count use the bulk path.
+    _BULK_SEMANTIC_KEY_THRESHOLD = 8
+
     def _semantic_masks_for_mesh(
         self,
         mesh: MeshArrays,
@@ -1258,21 +1261,16 @@ class RetainedViewer:
     ) -> dict[str, np.ndarray]:
         """Build compact masks for one primary mesh or incremental chunk."""
 
-        selected: dict[str, list[np.ndarray]] = {
-            "elements": [], "lines": [], "points": [],
-        }
-        preselected: dict[str, list[np.ndarray]] = {
-            "elements": [], "lines": [], "points": [],
-        }
-        hidden: dict[str, list[np.ndarray]] = {
-            "elements": [], "lines": [], "points": [],
-        }
+        selected, preselected, hidden = (
+            {"elements": [], "lines": [], "points": []} for _ in range(3)
+        )
         if isinstance(table, PackedOwnerTable):
             # Pure application tables have an exact, bounded public-key set.
             # Model-domain rows may resolve dynamically, so keep their full
             # selected-key path. Compute per call to follow semantic updates.
             mesh_selected_keys = selected_keys
-            if not np.any(table.domains == 0):
+            pure = not np.any(table.domains == 0)
+            if pure:
                 available_keys = set(table.string_keys)
                 numeric_rows = (table.domains == 1) & (table.string_slots == np.iinfo(np.uint32).max)
                 numeric_keys = {int(value) for value in table.numeric_ids[numeric_rows]}
@@ -1283,6 +1281,8 @@ class RetainedViewer:
                             mesh_selected_keys.add(key)
                     except (TypeError, ValueError):
                         pass
+            # Bulk lookups are shared by the three primitive kinds of this call.
+            bulk = None  # (keys, row mask, exact keys) shared across kinds
             for primitive_kind, suffix in (
                 ("triangle", "elements"),
                 ("line", "lines"),
@@ -1290,13 +1290,32 @@ class RetainedViewer:
             ):
                 semantic = cache.setdefault(f"semantic_{suffix}", {})
                 hit_values = cache.setdefault(f"hit_{suffix}", {})
+                uncached: list[str] = []
                 for key in mesh_selected_keys:
                     values = semantic.get(key)
                     if values is None:
-                        values = self._semantic_primitives_for_key(
-                            mesh, table, resolver, key, primitive_kind
-                        )
-                        semantic[key] = values
+                        uncached.append(key)
+                    elif len(values):
+                        selected[suffix].append(values)
+                if pure and len(uncached) > self._BULK_SEMANTIC_KEY_THRESHOLD:
+                    # Many selected application keys (drag selection): resolve
+                    # them together instead of one scan per key. The key list
+                    # is iterated in the same order for each kind, so equal
+                    # lists reuse the row mask.
+                    if bulk is None or bulk[0] != uncached:
+                        bulk = (uncached, *self._selected_application_rows(table, uncached))
+                    values = self._primitives_for_owner_rows(
+                        mesh, table, bulk[1], primitive_kind
+                    )
+                    if values is not None:  # None: unsupported CSR, use per key
+                        if len(values):
+                            selected[suffix].append(values)
+                        uncached = bulk[2]
+                for key in uncached:
+                    values = self._semantic_primitives_for_key(
+                        mesh, table, resolver, key, primitive_kind
+                    )
+                    semantic[key] = values
                     if len(values):
                         selected[suffix].append(values)
                 if preselected_key is not None:
@@ -1506,6 +1525,104 @@ class RetainedViewer:
 
 
     @staticmethod
+    def _selected_application_rows(
+        table: PackedOwnerTable,
+        keys: Sequence[str],
+    ) -> tuple[np.ndarray, list[str]]:
+        """Mark every application owner row matched by any of ``keys``.
+
+        Uses the same matching rules as ``_semantic_primitives_for_key``: a
+        string owner matches its exact key and a numeric owner matches
+        ``int(key) >= 0``. Returns the boolean row mask plus keys whose integer
+        value does not fit the packed uint64 column; those must keep using the
+        exact per-key path. Only valid for tables without model-domain rows.
+        """
+
+        none = np.iinfo(np.uint32).max
+        wanted = {str(key) for key in keys}
+        # Only the first occurrence of a string owns its slot, like index().
+        slot_selected = np.zeros(len(table.string_keys), dtype=bool)
+        seen: set[str] = set()
+        for slot, value in enumerate(table.string_keys):
+            if value not in seen:
+                seen.add(value)
+                slot_selected[slot] = value in wanted
+        numeric: set[int] = set()
+        exact_keys: list[str] = []
+        for key in keys:
+            try:
+                value = int(key)
+            except (TypeError, ValueError):
+                continue
+            if value < 0:
+                continue
+            if value >= 1 << 64:
+                exact_keys.append(key)
+            else:
+                numeric.add(value)
+        rows = np.zeros(table.owner_count, dtype=bool)
+        application = table.domains == 1
+        if slot_selected.any():
+            string_rows = (
+                application
+                & (table.string_slots != none)
+                & (table.string_slots < len(slot_selected))
+            )
+            rows[string_rows] = slot_selected[table.string_slots[string_rows]]
+        if numeric:
+            numeric_rows = application & (table.string_slots == none)
+            rows |= numeric_rows & np.isin(
+                table.numeric_ids, np.fromiter(numeric, dtype=np.uint64, count=len(numeric))
+            )
+        return rows, exact_keys
+
+
+    @staticmethod
+    def _primitives_for_owner_rows(
+        mesh: MeshArrays,
+        table: PackedOwnerTable,
+        rows: np.ndarray,
+        primitive_kind: str,
+    ) -> Optional[np.ndarray]:
+        """Return sorted unique mask values of primitives owned by ``rows``.
+
+        One pass over the packed indices plus a binary search (searchsorted)
+        per matching entry, then a sort for uniqueness. The array lengths
+        bound memory usage regardless of the index values. Returns ``None`` for an invalid or unsupported layout
+        (non-integer dtypes, wrong shapes, offsets not starting at 0, ending at
+        ``len(indices)`` or non-decreasing, indices outside ``rows``) so the
+        caller keeps the per-key behavior.
+        """
+
+        indices = getattr(table, f"{primitive_kind}_indices")
+        offsets = getattr(table, f"{primitive_kind}_offsets")
+        if not (
+            isinstance(indices, np.ndarray) and isinstance(offsets, np.ndarray)
+            and isinstance(rows, np.ndarray)
+            and indices.ndim == 1 and offsets.ndim == 1 and rows.ndim == 1
+            and indices.dtype.kind in "iu" and offsets.dtype.kind in "iu"
+            and rows.dtype == np.bool_
+            and len(offsets) >= 1 and len(rows) == table.owner_count
+            and int(offsets[0]) == 0 and int(offsets[-1]) == len(indices)
+            and bool(np.all(offsets[1:] >= offsets[:-1]))
+        ):
+            return None
+        if not len(indices):
+            return np.empty(0, dtype=np.uint32)
+        if int(indices.min()) < 0 or int(indices.max()) >= len(rows):
+            return None
+        positions = np.flatnonzero(rows[indices])
+        owned = np.searchsorted(offsets, positions, side="right") - 1
+        if primitive_kind == "triangle":
+            if mesh.triangle_to_element is None:
+                owned = owned[owned < mesh.triangle_count]
+            else:
+                mapping = mesh.triangle_to_element
+                owned = mapping[owned[owned < len(mapping)]]
+        return np.unique(owned).astype(np.uint32, copy=False)
+
+
+    @staticmethod
     def _cache_hit_elements(
         handle: MeshHandle,
         entry: dict[str, Any],
@@ -1629,6 +1746,30 @@ class RetainedViewer:
         return np.asarray(result, dtype=np.float64).reshape((-1, 3))
 
 
+    @staticmethod
+    def _packed_binding(table, resolver, primitive_kind, primitive) -> Optional[PickBinding]:
+        """The packed row's binding; None when it has no owners or is unreadable.
+
+        Never a tag or mesh fallback, so a non-None result depends only on
+        the row's owner indices (and is safe to share between equal rows).
+        """
+        try:
+            owners = table.owners_for(primitive_kind, primitive, resolver)
+        except IndexError:
+            return None
+        converted = tuple(
+            owner
+            if isinstance(owner, PickOwner)
+            else PickOwner(
+                f"{owner.model_id}:{owner.kind}:{owner.id}",
+                f"geometry.{owner.kind}",
+                owner.priority,
+                owner,
+            )
+            for owner in owners
+        )
+        return PickBinding(converted) if converted else None
+
     def _selection_binding(
         self,
         handle: MeshHandle,
@@ -1647,23 +1788,9 @@ class RetainedViewer:
             except KeyError:
                 return None
         if isinstance(table, PackedOwnerTable):
-            try:
-                owners = table.owners_for(primitive_kind, primitive, resolver)
-            except IndexError:
-                owners = ()
-            converted = tuple(
-                owner
-                if isinstance(owner, PickOwner)
-                else PickOwner(
-                    f"{owner.model_id}:{owner.kind}:{owner.id}",
-                    f"geometry.{owner.kind}",
-                    owner.priority,
-                    owner,
-                )
-                for owner in owners
-            )
-            if converted:
-                return PickBinding(converted)
+            binding = self._packed_binding(table, resolver, primitive_kind, primitive)
+            if binding is not None:
+                return binding
         tags = tuple(entry.get("tags", ()))
         if tags:
             return PickBinding(
@@ -1686,6 +1813,8 @@ class RetainedViewer:
             viewport,
             camera.position.to_tuple(),
             camera.target.to_tuple(),
+            # world_up fixes the camera roll and so the projection basis.
+            camera.world_up.to_tuple(),
             camera.fov,
             camera.near,
             camera.far,
@@ -1725,18 +1854,11 @@ class RetainedViewer:
         plane = self._effective_section
         projected: list[ProjectedPrimitive] = []
         primitive_id = 0
-
-        def camera_points(world: np.ndarray) -> np.ndarray:
-            return (world - origin) @ basis.T
-
-        def screen_points(camera_values: np.ndarray) -> tuple[tuple[float, float], ...]:
-            return tuple(
-                (
-                    0.5 * width + float(point[0] * scale / point[2]),
-                    0.5 * height - float(point[1] * scale / point[2]),
-                )
-                for point in camera_values
-            )
+        # Stacked block math only without an enabled section; every other
+        # table (clipped scenes, ragged or lazy rows) takes the row path of
+        # the same ``_projected_rows`` generator.
+        batched = self._batched_projection and not (plane is not None and plane.enabled)
+        frame = (origin, basis.T, scale, near, far, width, height)
 
         for entry in self._display_entries().values():
             handle: MeshHandle = entry["handle"]
@@ -1748,150 +1870,24 @@ class RetainedViewer:
                     positions = positions + handle.deformation_scale * mesh.displacements
                 transform = handle.transform
                 world = positions @ transform[:3, :3].T + transform[:3, 3]
-                mapping = (
-                    mesh.triangle_to_element
-                    if mesh.triangle_to_element is not None
-                    else np.arange(mesh.triangle_count, dtype=np.uint32)
+                primitive_id = self._project_surfaces(
+                    "triangle", handle, entry, mesh, chunk_id, world, frame,
+                    plane, batched, projected, primitive_id,
                 )
-                for triangle, indices in enumerate(mesh.triangles):
-                    if (
-                        mesh.active_elements is not None
-                        and not bool(mesh.active_elements[int(mapping[triangle])])
-                    ):
-                        continue
-                    polygon = world[indices]
-                    if plane is not None and plane.enabled:
-                        polygon = np.asarray(
-                            [point.to_tuple() for point in plane.clip_polygon(polygon)],
-                            dtype=np.float64,
-                        ).reshape((-1, 3))
-                    camera_polygon = self._far_clip(
-                        self._near_clip(camera_points(polygon), near), far
-                    )
-                    if len(camera_polygon) < 3:
-                        continue
-                    projected_polygon = screen_points(camera_polygon)
-                    if entry.get("appearance", {}).get("cull_backface", True):
-                        signed_area = sum(
-                            projected_polygon[index][0]
-                            * projected_polygon[(index + 1) % len(projected_polygon)][1]
-                            - projected_polygon[(index + 1) % len(projected_polygon)][0]
-                            * projected_polygon[index][1]
-                            for index in range(len(projected_polygon))
-                        )
-                        # OpenGL's counter-clockwise front face becomes clockwise
-                        # after conversion to top-left screen coordinates.
-                        if signed_area >= -1.0e-9:
-                            continue
-                    binding = (
-                        self._selection_binding(
-                            handle,
-                            entry,
-                            "triangle",
-                            triangle,
-                            chunk_id=chunk_id,
-                        )
-                        if entry.get("appearance", {}).get("pickable", True)
-                        else None
-                    )
-                    if not self._semantic_binding_visible(binding):
-                        continue
-                    projected.append(
-                        ProjectedPrimitive(
-                            primitive_id,
-                            "polygon",
-                            projected_polygon,
-                            tuple(float(value) for value in camera_polygon[:, 2]),
-                            binding,
-                            layer=float(entry.get("layer", 0)),
-                            item=int(entry.get("item", -1)),
-                        )
-                    )
-                    primitive_id += 1
-                if (
-                    mesh.lines is not None
-                    and (
-                        getattr(self, "show_mesh_lines", True)
-                        or not entry.get("appearance", {}).get("mesh_lines", False)
-                    )
+                if mesh.lines is not None and (
+                    getattr(self, "show_mesh_lines", True)
+                    or not entry.get("appearance", {}).get("mesh_lines", False)
                 ):
-                    for line, indices in enumerate(mesh.lines):
-                        if mesh.line_to_element is not None and mesh.active_elements is not None and not mesh.active_elements[int(mesh.line_to_element[line])]:
-                            continue
-                        segment = world[indices]
-                        if plane is not None and plane.enabled:
-                            clipped = plane.clip_segment(segment[0], segment[1])
-                            if clipped is None:
-                                continue
-                            segment = np.asarray(
-                                [point.to_tuple() for point in clipped], dtype=np.float64
-                            )
-                        camera_segment = camera_points(segment)
-                        first_inside = camera_segment[0, 2] >= near
-                        second_inside = camera_segment[1, 2] >= near
-                        if not first_inside and not second_inside:
-                            continue
-                        if first_inside != second_inside:
-                            amount = (near - camera_segment[0, 2]) / (
-                                camera_segment[1, 2] - camera_segment[0, 2]
-                            )
-                            intersection = camera_segment[0] + amount * (
-                                camera_segment[1] - camera_segment[0]
-                            )
-                            camera_segment[0 if not first_inside else 1] = intersection
-                        first_inside = camera_segment[0, 2] <= far
-                        second_inside = camera_segment[1, 2] <= far
-                        if not first_inside and not second_inside:
-                            continue
-                        if first_inside != second_inside:
-                            amount = (far - camera_segment[0, 2]) / (
-                                camera_segment[1, 2] - camera_segment[0, 2]
-                            )
-                            intersection = camera_segment[0] + amount * (
-                                camera_segment[1] - camera_segment[0]
-                            )
-                            camera_segment[0 if not first_inside else 1] = intersection
-                        binding = (
-                            self._selection_binding(
-                                handle,
-                                entry,
-                                "line",
-                                line,
-                                chunk_id=chunk_id,
-                            )
-                            if entry.get("appearance", {}).get("pickable", True)
-                            and not entry.get("appearance", {}).get("mesh_lines", False)
-                            else None
-                        )
-                        if not self._semantic_binding_visible(binding):
-                            continue
-                        line_depths = tuple(
-                            float(value) for value in camera_segment[:, 2]
-                        )
-                        if (
-                            entry.get("appearance", {}).get("line_overlay", False)
-                            or not getattr(self, "_occlude_lines", True)
-                        ):
-                            line_depths = (near, near)
-                        projected.append(
-                            ProjectedPrimitive(
-                                primitive_id,
-                                "segment",
-                                screen_points(camera_segment),
-                                line_depths,
-                                binding,
-                                radius=2.5,
-                                layer=float(entry.get("layer", 0)),
-                                item=int(entry.get("item", -1)),
-                            )
-                        )
-                        primitive_id += 1
+                    primitive_id = self._project_surfaces(
+                        "line", handle, entry, mesh, chunk_id, world, frame,
+                        plane, batched, projected, primitive_id,
+                    )
                 if mesh.point_indices is not None:
                     for point, node in enumerate(mesh.point_indices):
                         position = world[int(node)]
                         if plane is not None and plane.enabled and not plane.contains(position):
                             continue
-                        camera_point = camera_points(position[None, :])[0]
+                        camera_point = ((position[None, :] - origin) @ basis.T)[0]
                         if not near <= camera_point[2] < far:
                             continue
                         binding = (
@@ -1911,7 +1907,7 @@ class RetainedViewer:
                             ProjectedPrimitive(
                                 primitive_id,
                                 "point",
-                                screen_points(camera_point[None, :]),
+                                self._projected_points(camera_point[None, :], frame),
                                 (
                                     near
                                     if entry.get("appearance", {}).get("point_overlay", False)
@@ -1934,6 +1930,295 @@ class RetainedViewer:
     ) -> ProjectedSelectionIndex:
         """Index the projected primitives; backends may adjust them first."""
         return ProjectedSelectionIndex(projected, width, height)
+
+
+    # Hosts that opt in (QtViewer) project regular triangle and line tables in
+    # stacked float64 blocks. Results equal the scalar loop; see below.
+    _batched_projection = False
+    _PROJECTION_BLOCK = 8192
+
+
+    @staticmethod
+    def _projected_points(camera_values: np.ndarray, frame: tuple) -> tuple:
+        _origin, _basis, scale, _near, _far, width, height = frame
+        return tuple(
+            (
+                0.5 * width + float(point[0] * scale / point[2]),
+                0.5 * height - float(point[1] * scale / point[2]),
+            )
+            for point in camera_values
+        )
+
+
+    @staticmethod
+    def _clip_camera_segment(segment: np.ndarray, near: float, far: float):
+        """Near then far clip of one camera-space segment (None: rejected)."""
+        first_inside = segment[0, 2] >= near
+        second_inside = segment[1, 2] >= near
+        if not first_inside and not second_inside:
+            return None
+        if first_inside != second_inside:
+            amount = (near - segment[0, 2]) / (segment[1, 2] - segment[0, 2])
+            intersection = segment[0] + amount * (segment[1] - segment[0])
+            segment[0 if not first_inside else 1] = intersection
+        first_inside = segment[0, 2] <= far
+        second_inside = segment[1, 2] <= far
+        if not first_inside and not second_inside:
+            return None
+        if first_inside != second_inside:
+            amount = (far - segment[0, 2]) / (segment[1, 2] - segment[0, 2])
+            intersection = segment[0] + amount * (segment[1] - segment[0])
+            segment[0 if not first_inside else 1] = intersection
+        return segment
+
+
+    def _packed_csr_rows(self, handle, entry, kind, chunk_id):
+        """``(table, offsets, indices)`` when equal rows may share a binding.
+
+        Only the plain packed, resolver-free path with the stock
+        ``_selection_binding`` and structurally standard CSR arrays (1-D,
+        unsigned) qualifies. Nothing is scanned: the caller bounds-checks each
+        row and shares only a genuine packed binding, so a row that falls back
+        (tags, mesh identity, unreadable owners) is never cached.
+        """
+        if "_selection_binding" in vars(self) or (
+            type(self)._selection_binding is not RetainedViewer._selection_binding
+        ):
+            return None
+        if chunk_id is None:
+            table = entry.get("owners")
+            resolver = entry.get("owner_resolver")
+        else:
+            try:
+                table, resolver = handle.chunk_ownership(chunk_id)
+            except KeyError:
+                return None
+        if type(table) is not PackedOwnerTable or resolver is not None:
+            return None
+        if kind not in ("triangle", "line"):
+            return None
+        offsets = getattr(table, f"{kind}_offsets")
+        indices = getattr(table, f"{kind}_indices")
+        for array in (offsets, indices):
+            if not (isinstance(array, np.ndarray) and array.ndim == 1 and array.dtype.kind == "u"):
+                return None
+        return table, offsets, indices
+
+
+    def _project_surfaces(
+        self, kind, handle, entry, mesh, chunk_id, world, frame, plane,
+        batched, projected, primitive_id,
+    ) -> int:
+        """Append the triangles or lines of one mesh; return the next ordinal.
+
+        ``_projected_rows`` decides which rows survive and supplies their
+        screen points and depths; binding, visibility and ordinals are
+        handled here once for every table kind and projection route.
+        """
+        triangle = kind == "triangle"
+        table = mesh.triangles if triangle else mesh.lines
+        appearance = entry.get("appearance", {})
+        columns = 3 if triangle else 2
+        # The one regularity check of this table kind.
+        regular = (
+            batched
+            and isinstance(table, np.ndarray)
+            and table.ndim == 2
+            and table.shape[1] == columns
+            and table.dtype.kind in "iu"
+        )
+        mesh_outline = not triangle and appearance.get("mesh_lines", False)
+        bound = appearance.get("pickable", True) and not mesh_outline
+        # A mesh outline never has a binding and is skipped by every
+        # selection query and by the highlight HUD, so its geometry is never
+        # needed; it still consumes its ordinals. Unpickable lines that are
+        # not mesh outlines keep their segments: the HUD draws them for
+        # their entry tags.
+        inert = regular and mesh_outline
+        if inert and not self._semantic_binding_visible(None):
+            return primitive_id
+        rows = self._projected_rows(
+            kind, table, mesh, world, frame, plane, regular,
+            appearance.get("cull_backface", True) if triangle else False,
+            geometry=not inert,
+        )
+        if inert:
+            return primitive_id + sum(1 for _ in rows)
+        near = frame[3]
+        overlay = not triangle and (
+            appearance.get("line_overlay", False)
+            or not getattr(self, "_occlude_lines", True)
+        )
+        layer = float(entry.get("layer", 0))
+        item = int(entry.get("item", -1))
+        packed = (
+            self._packed_csr_rows(handle, entry, kind, chunk_id)
+            if bound and regular
+            else None
+        )
+        last_key = last_binding = None
+        for row, points, depths in rows:
+            binding = None
+            if bound:
+                key = None
+                if packed is not None and 0 <= row < len(packed[1]) - 1:
+                    start, stop = int(packed[1][row]), int(packed[1][row + 1])
+                    if 0 <= start < stop <= len(packed[2]):
+                        key = packed[2][start:stop].tobytes()
+                if key is not None and key == last_key:
+                    # Equal owner rows of adjacent triangles: reuse the
+                    # immutable binding instead of rebuilding identical owners.
+                    binding = last_binding
+                else:
+                    if key is not None:
+                        binding = self._packed_binding(packed[0], None, kind, row)
+                    # Only a genuine packed binding is ever remembered.
+                    last_key, last_binding = (key, binding) if binding is not None else (None, None)
+                    if binding is None:
+                        binding = self._selection_binding(
+                            handle, entry, kind, row, chunk_id=chunk_id
+                        )
+            if not self._semantic_binding_visible(binding):
+                continue
+            if triangle:
+                primitive = ProjectedPrimitive(
+                    primitive_id, "polygon", points, depths, binding,
+                    layer=layer, item=item,
+                )
+            else:
+                primitive = ProjectedPrimitive(
+                    primitive_id, "segment", points,
+                    (near, near) if overlay else depths, binding,
+                    radius=2.5, layer=layer, item=item,
+                )
+            projected.append(primitive)
+            primitive_id += 1
+        return primitive_id
+
+
+    def _projected_rows(
+        self, kind, table, mesh, world, frame, plane, regular, cull, *, geometry=True
+    ):
+        """Yield ``(row, points, depths)`` for each surviving triangle or line.
+
+        One clip/cull definition serves every route. ``regular`` tables are
+        projected in bounded blocks of stacked float64 arithmetic in the
+        scalar operation order: rows wholly between near and far need no
+        clipping and the rest run the shared clip. Any other table (enabled
+        section, ragged or lazily traversed rows) is visited row by row, and
+        a row is yielded before the next is fetched. Rows of inactive
+        elements are dropped before any transform. With ``geometry`` false
+        only the surviving rows are reported (points and depths are None).
+        """
+        origin, basis_t, scale, near, far, width, height = frame
+        triangle = kind == "triangle"
+        mapping = mesh.triangle_to_element if triangle else mesh.line_to_element
+        active = mesh.active_elements
+        if active is not None and (triangle or mapping is not None):
+            active = np.asarray(active)
+            if mapping is not None:
+                mapping = np.asarray(mapping)
+        else:
+            active = None
+
+        def live(rows):
+            """Activity of the elements of ``rows`` (an index or an array)."""
+            return np.asarray(active[rows if mapping is None else mapping[rows]], dtype=bool)
+
+        def clip(camera):
+            """Clip one camera-space row to (points, depths); None: dropped."""
+            if triangle:
+                polygon = self._far_clip(self._near_clip(camera, near), far)
+                if len(polygon) < 3:
+                    return None
+                points = self._projected_points(polygon, frame)
+                if cull:
+                    # OpenGL's counter-clockwise front face becomes clockwise
+                    # after conversion to top-left screen coordinates.
+                    total = sum(
+                        points[index][0] * points[(index + 1) % len(points)][1]
+                        - points[(index + 1) % len(points)][0] * points[index][1]
+                        for index in range(len(points))
+                    )
+                    if total >= -1.0e-9:
+                        return None
+            else:
+                polygon = self._clip_camera_segment(np.array(camera), near, far)
+                if polygon is None:
+                    return None
+                points = self._projected_points(polygon, frame)
+            return points, tuple(float(value) for value in polygon[:, 2])
+
+        if not regular:
+            clipping = plane is not None and plane.enabled
+            for row, indices in enumerate(table):
+                if active is not None and not live(row):
+                    continue
+                corners = world[indices]
+                if clipping:
+                    clipped = (
+                        plane.clip_polygon(corners)
+                        if triangle
+                        else plane.clip_segment(corners[0], corners[1])
+                    )
+                    if clipped is None:
+                        continue
+                    corners = np.asarray(
+                        [point.to_tuple() for point in clipped], dtype=np.float64
+                    ).reshape((-1, 3))
+                result = clip((corners - origin) @ basis_t)
+                if result is not None:
+                    yield row, *(result if geometry else (None, None))
+            return
+        count = len(table)
+        for start in range(0, count, self._PROJECTION_BLOCK):
+            stop = min(count, start + self._PROJECTION_BLOCK)
+            ids = np.arange(start, stop)
+            block = table[start:stop]
+            if active is not None:
+                flags = live(ids)
+                if not flags.any():
+                    continue
+                if not flags.all():
+                    ids = ids[flags]
+                    block = table[ids]
+            camera = (world[block] - origin) @ basis_t
+            z = camera[:, :, 2]
+            with np.errstate(all="ignore"):
+                inside = (z >= near).all(axis=1) & (z <= far).all(axis=1)
+                keep = ~inside
+                if geometry or cull:
+                    sx = 0.5 * width + camera[:, :, 0] * scale / z
+                    sy = 0.5 * height - camera[:, :, 1] * scale / z
+                if cull:
+                    area = (
+                        (sx[:, 0] * sy[:, 1] - sx[:, 1] * sy[:, 0])
+                        + (sx[:, 1] * sy[:, 2] - sx[:, 2] * sy[:, 1])
+                    ) + (sx[:, 2] * sy[:, 0] - sx[:, 0] * sy[:, 2])
+                    keep |= ~(area >= -1.0e-9)
+                else:
+                    keep |= inside
+            chosen = np.flatnonzero(keep)
+            if not len(chosen):
+                continue
+            if geometry:
+                sx_list, sy_list, z_list = sx.tolist(), sy.tolist(), z.tolist()
+            inside_list = inside.tolist()
+            for position, row in zip(chosen.tolist(), ids[chosen].tolist()):
+                if not inside_list[position]:
+                    result = clip(camera[position])
+                    if result is not None:
+                        yield row, *(result if geometry else (None, None))
+                elif geometry:
+                    yield (
+                        row,
+                        tuple(zip(sx_list[position], sy_list[position])),
+                        tuple(z_list[position]),
+                    )
+                else:
+                    yield row, None, None
+
+
 
 
     def _gpu_point_hits(
@@ -4208,8 +4493,13 @@ class RetainedViewer:
                     for points in self._surface_outline_segments(entry, chunk_id, mesh, triangles, world):
                         hud.line(*((point[0] / ratio, point[1] / ratio) for point in points), color, width=2.5)
 
-    def _render_hud(self, viewport: tuple[int, int], *, target=None) -> None:
-        """Render labels, legends, selection outlines and gestures in OpenGL."""
+    def _render_hud(self, viewport: tuple[int, int], *, target=None,
+                    gesture: bool = True) -> None:
+        """Render labels, legends, selection outlines and gestures in OpenGL.
+
+        ``gesture=False`` omits the selection marquee and section gizmo, which
+        a host may draw separately with ``_render_gesture_hud``.
+        """
 
         ratio = self._sync_pixel_ratio()
         hud = self._hud
@@ -4422,6 +4712,16 @@ class RetainedViewer:
                 else:
                     hud.circle(logical(primitive.points[0]), max(5.0, primitive.radius / ratio + 2), color, width=2.0)
 
+        if gesture:
+            self._draw_gesture_hud(hud, logical)
+        if target is None:
+            hud.render()
+        else:
+            hud.render(target=target)
+
+    def _draw_gesture_hud(self, hud, logical) -> None:
+        """Selection marquee/lasso, then the section gizmo (drawing order)."""
+
         if self._selection_dragging and self._selection_press and self._selection_current:
             start, current = logical(self._selection_press), logical(self._selection_current)
             if self._selection_config.tool is SelectionTool.LASSO:
@@ -4438,10 +4738,32 @@ class RetainedViewer:
 
         gizmo=getattr(self,"_section_gizmo",None)
         if gizmo is not None:gizmo.draw(hud)
+
+    def _gesture_hud_active(self) -> bool:
+        """True while a selection marquee/lasso is being drawn."""
+
+        return bool(self._selection_dragging and self._selection_press
+                    and self._selection_current)
+
+    def _render_gesture_hud(self, viewport: tuple[int, int], *, target=None) -> None:
+        """Render only the part ``_render_hud(gesture=False)`` leaves out."""
+
+        ratio = self._sync_pixel_ratio()
+        hud = self._hud
+        if ratio == 1.0:
+            hud.begin(viewport)
+        else:
+            hud.begin(viewport, ratio)
+        self._draw_gesture_hud(hud, lambda point: (point[0] / ratio, point[1] / ratio))
         if target is None:
             hud.render()
         else:
             hud.render(target=target)
+
+    def _redraw_selection_drag(self) -> None:
+        """Redraw after a selection drag moved; hosts may repaint cheaply."""
+
+        self.redraw()
 
 
     def redraw(self) -> None:

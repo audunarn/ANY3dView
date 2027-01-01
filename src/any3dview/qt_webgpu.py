@@ -118,6 +118,10 @@ class _Metadata(_SoftwareResources):
 
 
 class _BitmapSurface(_InputSurface, QWidget):
+    # The HUD (including a selection marquee) is painted over the retained
+    # readback on every paint, so a drag move needs no new scene revision.
+    retains_scene_for_gesture = True
+
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
@@ -670,14 +674,24 @@ class QtWebGPUViewer(QtViewer):
         from dataclasses import replace
         from .selection import ProjectedSelectionIndex
         styles={entry["item"]:entry["appearance"] for entry in self._display_entries().values()}
+        ratio=self.pixel_ratio
         primitives=[]
         for primitive in projected:
             style=styles.get(primitive.item,{})
             if style.get("opacity",1)<=0:continue
             if primitive.shape=="segment":
-                primitive=replace(primitive,radius=max(primitive.radius,float(style.get("line_width",1))*self.pixel_ratio*.5))
+                radius=max(primitive.radius,float(style.get("line_width",1))*ratio*.5)
+                if radius!=primitive.radius:primitive=replace(primitive,radius=radius)
             primitives.append(primitive)
         return ProjectedSelectionIndex(primitives,width,height)
+
+    def _selection_key(self, viewport):
+        # The adjusted index also consumes the device pixel ratio, drawn line
+        # widths and invisibility; scalar/colour appearance stays out.
+        return (*super()._selection_key(viewport), self.pixel_ratio,
+                tuple((entry["item"],entry["appearance"].get("opacity",1)<=0,
+                       entry["appearance"].get("line_width",1))
+                      for entry in self._display_entries().values()))
 
     def query_point(self,x,y,*,selection_filter=None,radius=None,config=None,front_only=False):
         from dataclasses import replace

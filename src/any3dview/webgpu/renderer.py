@@ -344,18 +344,43 @@ def camera_matrix(camera, width, height):
 def _selection_edges(positions, indices, selected_rows):
     """Three boundary flags per selected triangle, joining split vertices."""
     selected = indices[selected_rows]
-    # Equality within the selected region is sufficient. Sorting the whole
-    # position array for each hover can dominate rendering a large mesh.
-    if selected.size < len(positions):
-        _, inverse = np.unique(positions[selected.ravel()], axis=0, return_inverse=True)
-        triangles = inverse.reshape(-1, 3)
-    else:
-        _, inverse = np.unique(positions, axis=0, return_inverse=True)
-        triangles = inverse.ravel()[selected]
-    edges = np.sort(triangles[:, [[1, 2], [2, 0], [0, 1]]].reshape(-1, 2), axis=1)
-    _, inverse, counts = np.unique(edges, axis=0, return_inverse=True, return_counts=True)
-    boundary = (counts[inverse] != 2).reshape(-1, 3)
+    if selected.size == 0:
+        return np.zeros(0, dtype=np.uint32)
+    triangles = _dense_selected_vertices(positions, selected)
+    # Edge order (1,2), (2,0), (0,1) gives flag bits 1, 2, 4.
+    first, second = triangles[:, [1, 2, 0]], triangles[:, [2, 0, 1]]
+    lo = np.minimum(first, second).ravel()
+    hi = np.maximum(first, second).ravel()
+    count = int(triangles.max()) + 1
+    if count * count <= 1 << 64:
+        keys = lo.astype(np.uint64) * np.uint64(count) + hi.astype(np.uint64)
+        _, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    else:  # packed key would overflow; keep the exact pair comparison
+        _, inverse, counts = np.unique(np.stack([lo, hi], axis=1), axis=0,
+                                       return_inverse=True, return_counts=True)
+    boundary = (counts[inverse.ravel()] != 2).reshape(-1, 3)
     return (boundary * np.array([1, 2, 4], dtype=np.uint32)).sum(axis=1, dtype=np.uint32)
+
+
+def _dense_selected_vertices(positions, selected):
+    """Dense ids (shape like ``selected``) equal iff position rows compare equal."""
+    unique_index, inverse = np.unique(selected.ravel(), return_inverse=True)
+    rows = np.asarray(positions)[unique_index]
+    order = np.lexsort(rows.T[::-1])
+    ordered = rows[order]
+    step = np.zeros(len(rows), dtype=np.int64)
+    step[1:] = np.any(ordered[1:] != ordered[:-1], axis=1)
+    dense = np.empty(len(rows), dtype=np.int64)
+    dense[order] = np.cumsum(step)
+    flat = dense[inverse.ravel()]
+    if selected.size < len(positions) and rows.dtype.kind in "fc":
+        # The sparse path compared each occurrence. Repeated NaNs therefore
+        # had distinct ids. The dense path compared each source vertex once.
+        has_nan = np.isnan(rows).any(axis=1)
+        if has_nan.any():
+            occurrences = np.flatnonzero(has_nan[inverse.ravel()])
+            flat[occurrences] = len(rows) + np.arange(len(occurrences))
+    return flat.reshape(-1, 3)
 
 
 def _corner_references(topology, indices, element_ids, positions, selected_rows):

@@ -330,11 +330,8 @@ class _InputSurface:
     def _event(self, event):
         p = event.position()
         ratio = self.devicePixelRatioF()
-        modifiers = event.modifiers()
-        state = (1 if modifiers & Qt.ShiftModifier else 0)
-        state |= 4 if modifiers & Qt.ControlModifier else 0
-        state |= 8 if modifiers & Qt.AltModifier else 0
-        return SimpleNamespace(x=round(p.x()*ratio), y=round(p.y()*ratio), state=state)
+        return SimpleNamespace(x=round(p.x()*ratio), y=round(p.y()*ratio),
+                               modifiers=event.modifiers())
 
     def mousePressEvent(self, event):
         self.owner._cancel_hover()
@@ -405,6 +402,10 @@ class _InputSurface:
 
 
 class _PaintSurface(_InputSurface, QWidget):
+    # Repaints the selection gesture over its retained image, so a drag move
+    # needs no new scene revision (see QtViewer._redraw_selection_drag).
+    retains_scene_for_gesture = True
+
     def __init__(self, owner):
         super().__init__(owner)
         self.owner = owner
@@ -420,27 +421,66 @@ class _PaintSurface(_InputSurface, QWidget):
         camera = owner.camera
         # External camera edits also invalidate the cache, even without an
         # explicit redraw. Logical size and DPR determine the raster target.
+        # While a marquee/lasso is drawn it (and the gizmo drawn after it) is
+        # painted over the cached image, so moving the pointer reuses the
+        # rasterized scene.  The split is NOT part of the cache key: a plain
+        # frame without a gizmo already equals the scene-only frame (no
+        # marquee exists before the drag), so even the first move reuses it.
+        # Only a frame that has the gizmo baked in is rebuilt once as a scene
+        # frame when a gesture starts; the exact full frame returns afterwards.
+        active = getattr(owner, "_gesture_hud_active", None)
+        split = bool(active is not None and active())
         key = (owner._software_revision, self.width(), self.height(),
                self.devicePixelRatioF(), camera.position.to_tuple(),
                camera.target.to_tuple(), camera.world_up.to_tuple(),
                camera.fov, camera.near, camera.far, owner.bg)
-        if key != self._cached_key:
+        has_gizmo = getattr(owner, "_section_gizmo", None) is not None
+        kind = getattr(self, "_cached_kind", None)
+        if self._cached_image is None or key != self._cached_key:
+            usable = False
+        elif split:
+            usable = kind == "scene" or (kind == "full" and not has_gizmo)
+        else:
+            usable = kind == "full"
+        if not usable:
+            kind = "scene" if split else "full"
             ratio = self.devicePixelRatioF()
             image = QImage(max(1,round(self.width()*ratio)),
                            max(1,round(self.height()*ratio)), QImage.Format_RGBA8888)
             image.setDevicePixelRatio(ratio)
             painter = QPainter(image)
             try:
-                owner._paint_software(painter)
+                if split:
+                    owner._paint_software(painter, gesture=False)
+                else:
+                    owner._paint_software(painter)
             finally:
                 if painter.isActive():
                     painter.end()
             self._cached_image, self._cached_key = image, key
+            self._cached_kind = kind
         painter = QPainter(self)
         try:
             painter.drawImage(QPointF(0,0), self._cached_image)
+            if split:
+                self._paint_gesture(painter)
         finally:
-            painter.end()
+            if painter.isActive():
+                painter.end()
+
+    def _paint_gesture(self, painter):
+        """Draw the marquee and gizmo over the cached scene (device-pixel HUD)."""
+        owner = self.owner
+        painter.save()
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            ratio = self.devicePixelRatioF()
+            painter.scale(1/ratio, 1/ratio)
+            owner._hud.painter = painter
+            owner._render_gesture_hud(owner.viewport_size)
+        finally:
+            owner._hud.painter = None
+            painter.restore()
 
 
 def _gl_surface_format():
@@ -583,6 +623,8 @@ class QtViewer(RetainedViewer, QWidget):
     """QWidget satisfying ViewerBackend through shared retained behavior."""
     render_error = Signal(str)
     backend_changed = Signal(str)
+    # Drag/region selection projects regular meshes in exact stacked blocks.
+    _batched_projection = True
     def __init__(self, parent=None, *, backend="software", **options):
         QWidget.__init__(self, parent)
         allowed = {k: options[k] for k in ("width", "height", "bg", "interactive_fps", "shading", "interaction_profile") if k in options}
@@ -772,6 +814,22 @@ class QtViewer(RetainedViewer, QWidget):
         self._software_revision += 1
         self.surface.update()
 
+    def _redraw_selection_drag(self):
+        """Repaint a moved marquee/lasso without invalidating retained scenes.
+
+        Only surfaces that paint the gesture over their own retained image
+        (software image cache, WebGPU readback frame) take the cheap path; a
+        plain update() leaves ``_software_revision`` alone, so the cached scene
+        is reused. Every other change still goes through ``redraw``, and the
+        redraw ending or cancelling the drag invalidates as before.
+        """
+        if self._closed or self._suspend_redraw:
+            return
+        if getattr(self.surface, "retains_scene_for_gesture", False):
+            self.surface.update()
+        else:
+            self.redraw()
+
     def cancel_redraw(self):
         pass  # Qt coalesces update requests; closed state prevents drawing.
 
@@ -813,7 +871,14 @@ class QtViewer(RetainedViewer, QWidget):
 
     def _press_select(self, event):
         self.surface.setFocus()
-        self._selection_modifiers = self._event_modifiers(event)
+        # Qt supplies the exact modifiers at press. Windows Tk's Mod1
+        # convention would discard a real Qt Alt drag.
+        flags = event.modifiers
+        self._selection_modifiers = (
+            bool(flags & Qt.ShiftModifier),
+            bool(flags & Qt.ControlModifier),
+            bool(flags & Qt.AltModifier),
+        )
         self._selection_operation = self._operation_from_modifiers(*self._selection_modifiers)
         point = (int(event.x), int(event.y))
         self._selection_press = self._selection_current = point
@@ -1245,7 +1310,7 @@ class QtViewer(RetainedViewer, QWidget):
             result.append(color)
         return result
 
-    def _paint_software(self, painter):
+    def _paint_software(self, painter, *, gesture=True):
         self._prune_software_prep()
         pixel_ratio = self.pixel_ratio
         painter.setRenderHint(QPainter.Antialiasing)
@@ -1436,8 +1501,13 @@ class QtViewer(RetainedViewer, QWidget):
             r=appearance["point_size"]*pixel_ratio/2
             painter.drawEllipse(QPointF(*p[:2]),r,r)
         self._hud.painter=painter
-        self._render_hud(self.viewport_size)
-        self._hud.painter=None
+        try:
+            if gesture:
+                self._render_hud(self.viewport_size)
+            else:
+                self._render_hud(self.viewport_size, gesture=False)
+        finally:
+            self._hud.painter=None  # never leave a dangling painter, even on error
         self._renderer.frame_count+=1
         self._renderer.draw_calls=len(faces)+len(lines)+len(points)+len(field_segments)
         painter.end()

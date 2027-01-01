@@ -275,14 +275,14 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           ANY3DVIEW_DISABLE_GPU: "1"
-        run: python -m pytest tests/test_qt_host.py -q -o pythonpath= --junitxml=qt-results.xml
+        run: python -m pytest tests/test_qt_host.py tests/test_qt_packed_outlines.py -q -o pythonpath= --junitxml=qt-results.xml
       - name: Linux software and required GPU host contracts
         if: runner.os == 'Linux'
         env:
           QT_QPA_PLATFORM: xcb
           LIBGL_ALWAYS_SOFTWARE: "1"
           ANY3DVIEW_RUN_QT_GPU_TESTS: "1"
-        run: xvfb-run -a python -m pytest tests/test_qt_host.py -q -o pythonpath= --junitxml=qt-results.xml
+        run: xvfb-run -a python -m pytest tests/test_qt_host.py tests/test_qt_packed_outlines.py -q -o pythonpath= --junitxml=qt-results.xml
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
         if: always()
         with:

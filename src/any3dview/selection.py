@@ -696,8 +696,22 @@ class ProjectedSelectionIndex:
         self._front_retained = 0
         # Cross-gesture memo of front answers (radius 0.75) for one exact
         # built-in filter configuration; see ``_fronts_keyed``.
-        self._front_memo: Dict[Tuple[object, ...], Optional[int]] = {}
-        self._front_memo_config: Optional[Tuple[object, ...]] = None
+        # The configuration and the dict filled under it are one published
+        # state, ``(config, memo)``; a changed configuration replaces the whole
+        # tuple and never reconfigures a dict that a batch may still hold.
+        self._front_memo_state: Tuple[
+            Optional[Tuple[object, ...]], Dict[Tuple[object, ...], Optional[int]]
+        ] = (None, {})
+
+    @property
+    def _front_memo(self) -> Dict[Tuple[object, ...], Optional[int]]:
+        """The currently published memo dict (read-only view of the state)."""
+        return self._front_memo_state[1]
+
+    @property
+    def _front_memo_config(self) -> Optional[Tuple[object, ...]]:
+        """The configuration the published memo was created for."""
+        return self._front_memo_state[0]
 
     def _build(self) -> None:
         max_x = max(0, (self.width - 1) // self.tile_size)
@@ -1171,7 +1185,9 @@ class ProjectedSelectionIndex:
         Only an exact built-in :class:`SelectionFilter` of plain strings, on an
         index whose front methods are all the base ones, is memoised.  The memo
         holds one filter configuration for one primitive tuple and canvas: any
-        other configuration, or a replaced primitive tuple, empties it first.
+        other configuration, or a replaced primitive tuple, publishes a new
+        empty dict.  A returned dict is never cleared for another
+        configuration, so a batch that captured it keeps filling only its own.
         """
         if type(selection_filter) is not SelectionFilter:
             return None
@@ -1186,7 +1202,8 @@ class ProjectedSelectionIndex:
         for name in _FRONT_HOOKS:
             if name in own or getattr(cls, name) is not getattr(ProjectedSelectionIndex, name):
                 return None
-        config = self._front_memo_config
+        state = self._front_memo_state
+        config = state[0]
         if (
             config is None
             or config[0] != kinds
@@ -1194,11 +1211,12 @@ class ProjectedSelectionIndex:
             or config[2] is not self.primitives
             or config[3:] != (self.width, self.height, self.tile_size)
         ):
-            self._front_memo.clear()
-            self._front_memo_config = (
-                kinds, prefixes, self.primitives, self.width, self.height, self.tile_size
+            state = (
+                (kinds, prefixes, self.primitives, self.width, self.height, self.tile_size),
+                {},
             )
-        return self._front_memo
+            self._front_memo_state = state
+        return state[1]
 
     def _fronts_keyed(
         self, needed: Dict[Tuple[object, ...], Point2], selection_filter: SelectionFilter
@@ -1209,7 +1227,9 @@ class ProjectedSelectionIndex:
         plain pixels are remembered (at most ``_FRONT_MEMO_ENTRIES``) and only
         unseen samples reach :meth:`_fronts`, whose answers for a sample do not
         depend on the rest of its batch.  Everything else, including every
-        override or custom filter, goes straight to :meth:`_fronts`.
+        override or custom filter, goes straight to :meth:`_fronts`.  The memo
+        dict is captured once: a query nested in :meth:`_fronts` for another
+        filter publishes a new dict, and this batch's answers land in its own.
         """
         samples = list(needed.values())
         memo = self._front_memo_for(selection_filter)

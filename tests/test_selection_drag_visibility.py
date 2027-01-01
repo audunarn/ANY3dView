@@ -1004,8 +1004,7 @@ def test_changed_filters_hold_one_configuration_and_keep_parity():
             assert _visible(fast, rect, filt) == _visible(slow, rect, filt)
             assert fast._front_memo_config[:2] == (filt.kinds, filt.key_prefixes)
     # An equal filter keeps the entries; a different one drops them before it stores its own.
-    fast._front_memo_config = None
-    fast._front_memo.clear()
+    fast._front_memo_state = (None, {})
     _visible(fast, RECT_A, faces)
     kept = dict(fast._front_memo)
     _visible(fast, RECT_A, SelectionFilter(kinds=frozenset({FACE})))
@@ -1144,3 +1143,53 @@ def test_custom_filters_and_subclasses_observe_every_query():
     assert instance_calls and len(instance_calls) % 2 == 0
     assert instance_calls[:len(instance_calls) // 2] == instance_calls[len(instance_calls) // 2:]
     assert not patched._front_memo
+
+
+def test_query_nested_in_a_batch_cannot_poison_the_memo_of_another_filter(monkeypatch):
+    node = ProjectedPrimitive(0, "point", ((6.5, 6.5),), (1.0,), PickBinding.one("n", "node"), radius=1.0)
+    edge = ProjectedPrimitive(1, "point", ((6.5, 6.5),), (2.0,), PickBinding.one("e", "edge"), radius=1.0)
+    index = ProjectedSelectionIndex([node, edge], 32, 32)
+    slow = ScalarIndex([node, edge], 32, 32)
+
+    def select(target, kind):
+        return [hit.key for hit in _visible(target, (1.0, 1.0, 20.0, 20.0),
+                                            SelectionFilter(kinds=frozenset({kind})))]
+
+    assert select(slow, "node") == ["n"] and select(slow, "edge") == ["e"]
+    original = ProjectedSelectionIndex._front_many
+    started, nested = [], []
+
+    def interrupting(self, *args, **kwargs):
+        if not started:  # one interruption: a whole edge query inside the first node batch
+            started.append(True)
+            nested.append(select(self, "edge"))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ProjectedSelectionIndex, "_front_many", interrupting)
+    assert select(index, "node") == ["n"]
+    assert nested == [["e"]]
+    # The in-flight node batch filled its own dict, not the one now published for edges.
+    assert select(index, "edge") == ["e"]
+    assert select(index, "node") == ["n"]
+    assert select(index, "edge") == ["e"]
+    monkeypatch.undo()
+    config, memo = index._front_memo_state
+    assert config[0] == frozenset({"edge"}) and memo
+    for key, front in memo.items():
+        assert front == index._front_reference((key[1], key[3]), 0.75, SelectionFilter(kinds=frozenset({"edge"})))
+
+
+def test_adjacent_samples_and_mixed_numeric_types_are_distinct_memo_keys():
+    point = ProjectedPrimitive(0, "point", ((9.5, 6.0),), (1.0,), PickBinding.one("p", "node"), radius=0.0)
+    above = math.nextafter(10.25, math.inf)  # 0.75 + one ulp away: outside the front radius
+    samples = [(10.25, 6.0), (above, 6.0), (10, 6), (10.0, 6.0)]
+    filt = SelectionFilter()
+    for order, expected in ((samples, [0, None, 0, 0]), (samples[::-1], [0, 0, None, 0])):
+        index = ProjectedSelectionIndex([point], 32, 32)
+        needed = {selection._sample_key(p): p for p in order}
+        assert len(needed) == 4 and all(selection._memoizable(key) for key in needed)
+        assert index._front_reference(order[0], 0.75, filt) == expected[0]
+        assert index._fronts_keyed(needed, filt) == expected
+        assert len(index._front_memo) == 4
+        assert index._fronts_keyed(needed, filt) == expected  # all four now answered by the memo
+        assert index._fronts_keyed(dict(reversed(list(needed.items()))), filt) == expected[::-1]
